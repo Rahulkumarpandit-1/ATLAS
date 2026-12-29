@@ -1,0 +1,1749 @@
+"""Backend orchestration service for the local ATLAS desktop UI.
+
+Wires together real Freefall modules with zero mockups:
+- MemoryStore (short-term context + SQLite preferences & approved notes)
+- TaskExecution (8-state task lifecycle + cancellation + history)
+- TTS (off / Windows System.Speech / fake)
+- Windows Credential Manager (never returns secret values to the UI)
+- Deterministic Windows tools (list_windows, switch_window, list_directory)
+- Freefall dry-run brain execution for natural-language tasks
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import secrets
+import shutil
+import socket
+import sys
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .. import credentials_win
+from ..audio.handsfree import HandsFreeVoiceLoop
+from ..audio.recorder import Recorder, SoundDeviceRecorder, list_input_devices
+from ..audio.stt import make_stt
+from ..audio.tts import TTS, WindowsSystemSpeechTTS, clamp_speed, make_tts
+from ..audio.utterance import clean_transcript
+from ..audio.vad import rms_dbfs
+from ..config import Config, load_config
+from ..memory import MemoryError, MemoryStore
+from ..redact import redact
+from ..server.pairing import PairingError, PairingRegistry
+from ..tasks.state import TaskExecution, TaskState
+from ..tools import windows_ops
+from ..typed_text import scrub as scrub_typed
+from . import computer_use
+from .agent import DEFAULT_GROQ_MODEL, FAST_GROQ_MODEL, AgentCore, PendingApproval
+from .context import ContextEngine
+from .intent import resolve_intent
+
+# Env vars managed in the Settings panel (names only; values never sent to UI).
+MANAGED_KEYS = (
+    "GEMINI_API_KEY",
+    "GROQ_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "DEEPSEEK_API_KEY",
+)
+
+SUPPORTED_PROVIDERS = (
+    f"groq-agent:{DEFAULT_GROQ_MODEL}",
+    "groq-agent:openai/gpt-oss-120b",
+    "groq-agent:openai/gpt-oss-20b",
+    "gemini:gemini-3.1-flash-lite",
+    "openrouter:anthropic/claude-haiku-5.5",
+    "openai:gpt-6-luna",
+    "fake:demo",
+)
+
+_CANCEL_TASK_RE = re.compile(
+    r"^(?:cancel|stop|abort|kill|forget\s+it|never\s*mind|leave\s+it|skip\s+it)"
+    r"(?:\s+(?:the\s+|this\s+|that\s+|current\s+|ongoing\s+|running\s+|active\s+)?(?:task|command|action|request|it|that)(?:\s+(?:please|now))?)?[.!?]*$",
+    re.I,
+)
+_VOICE_SLEEP_RE = re.compile(
+    r"^(?:stop|stop\s+listening(?:\s+to\s+me)?|stop\s+hearing(?:\s+me)?|pause\s+listening|go\s+to\s+sleep|sleep|standby|mute\s+mic)[.!?]*$",
+    re.I,
+)
+_LEADING_WAKE_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|hi|hello)\s+)?(?:atlas|atlast|at\s+last|adlas|atlis)\s*[,:.!?\-]+\s*(.+)$"
+    r"|^(?:(?:hey|ok|okay|hi|hello)\s+)?(?:atlas|atlast|at\s+last|adlas|atlis)\s+(.+)$",
+    re.I,
+)
+_VOICE_WAKE_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|hi|hello)\s+)?(?:atlas|atlast|at\s+last|adlas|atlis)(?:\s+wake\s+up)?[.!?]*$"
+    r"|^(?:start|start\s+listening(?:\s+to\s+me)?|start\s+now|wake\s+up|resume(?:\s+listening)?|listen(?:\s+to\s+me)?|begin)[.!?]*$",
+    re.I,
+)
+_CLOSE_ATLAS_RE = re.compile(
+    r"^(?:close|exit|quit|shut\s*down|turn\s+off|goodbye)\s+atlas[.!?]*$",
+    re.I,
+)
+_WAKE_STT_PROMPT = "ATLAS, Hey ATLAS, Start, Start listening, Wake up, Close ATLAS."
+_VOICE_APPROVE_PHRASES = frozenset(
+    {
+        "yes", "yeah", "yep", "yup", "approve", "approved", "approve it", "yes approve",
+        "ok approve", "okay approve", "please approve", "yes please", "confirm", "confirmed",
+        "allow", "allow it", "go ahead", "proceed", "do it", "ok", "okay", "sure",
+        "haan", "ha", "kar do", "theek hai", "yes do it", "okay do it", "ok do it",
+    }
+)
+_VOICE_DENY_PHRASES = frozenset(
+    {
+        "no", "nope", "deny", "denied", "deny it", "no deny", "please deny", "reject", "rejected",
+        "cancel", "cancel it", "no cancel", "stop", "stop it", "dont", "don't", "don't do it",
+        "dont do it", "abort", "nahi", "na", "mat karo", "ruko", "no thanks",
+    }
+)
+_APPROVAL_STT_PROMPT = "Approve, Deny, Yes, No, Cancel, Go ahead, Stop."
+_INTERRUPT_STT_PROMPT = "ATLAS, Hey ATLAS, Atlast, Cancel, Stop, Wait."
+
+
+def parse_voice_approval(text: str) -> bool | None:
+    """Strictly parse explicit voice Approve/Deny replies (never guesses on ambiguous text)."""
+    norm = re.sub(r"[^a-z0-9'\s]+", " ", (text or "").strip().casefold())
+    norm = " ".join(norm.split())
+    if norm in _VOICE_APPROVE_PHRASES:
+        return True
+    if norm in _VOICE_DENY_PHRASES:
+        return False
+    return None
+
+
+STT_VOCAB_PROMPT = (
+    "ATLAS, Antigravity, Google Chrome, Firefox, Chrome tab, YouTube, WhatsApp, VS Code, Notepad, "
+    "Play the song, Play the next song, Pause the song, Resume the song, Switch to Firefox, Switch to Chrome, "
+    "approve, deny, cancel, stop, start, open, close, mute, click, type, scroll."
+)
+
+ALLOWED_MODES = ("dry-run", "background")
+
+
+def find_windows_client() -> Path | None:
+    """Locate the compiled native Rust `freefall-windows.exe` binary if present."""
+    if sys.platform != "win32":
+        return None
+    candidates: list[Path] = []
+    if explicit := os.environ.get("FREEFALL_WINDOWS_BIN"):
+        candidates.append(Path(explicit))
+    if cargo_target := os.environ.get("CARGO_TARGET_DIR"):
+        candidates.append(Path(cargo_target) / "release" / "freefall-windows.exe")
+        candidates.append(Path(cargo_target) / "debug" / "freefall-windows.exe")
+    repo_root = Path(__file__).resolve().parents[3]
+    candidates.append(repo_root / "clients" / "target" / "release" / "freefall-windows.exe")
+    if on_path := shutil.which("freefall-windows"):
+        candidates.append(Path(on_path))
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def summarize_native_output(stdout: str, stderr: str, returncode: int, *, mode: str = "dry-run") -> tuple[bool, str]:
+    """Extract a clean, honest user-facing summary from `freefall-windows` stdout/stderr."""
+    says: list[str] = []
+    ok_count = 0
+    fail_lines: list[str] = []
+    for raw in stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("say: "):
+            says.append(line[5:].strip())
+        elif " ok=true" in line:
+            ok_count += 1
+        elif " ok=false" in line:
+            fail_lines.append(line)
+    if returncode != 0:
+        err = (stderr.strip() or "\n".join(fail_lines) or stdout.strip() or f"exit code {returncode}")[-500:]
+        return False, redact(err)
+    if says:
+        return True, scrub_typed(redact(" ".join(says)))
+    if fail_lines:
+        return False, scrub_typed(redact(fail_lines[-1]))
+    if ok_count:
+        if mode == "dry-run":
+            return (
+                True,
+                f"[DRY-RUN — nothing was clicked, typed, or launched] Planned {ok_count} command(s) via native Windows client.",
+            )
+        return True, f"Executed {ok_count} command(s) in {mode} mode via native Windows client."
+    tail = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    return True, scrub_typed(redact(tail[-1] if tail else "Completed."))
+
+_REMEMBER_RE = re.compile(r"^remember\s+([^=:]+?)\s*(?:=|:|is)\s*(.+)$", re.I)
+_OPEN_APP_RE = re.compile(
+    r"^(?:open|launch|start)\s+(.+?)(?:\s+(?:on|in)\s+(chrome|google chrome|edge|microsoft edge|firefox|browser))?[.!?]*$",
+    re.I,
+)
+_MEDIA_PAUSE_RE = re.compile(
+    r"^(?:(?:stop|pause|resume|toggle)\s+(?:the\s+|this\s+|my\s+)?(?:song|music|video|track|audio|playback|youtube)|pause|resume|unpause)[.!?]*$",
+    re.I,
+)
+_MEDIA_NAV_RE = re.compile(
+    r"^(?:(?:play|go\s+to|switch\s+to)\s+(?:the\s+)?)?(?:(next|skip|previous|prev)\s+(?:the\s+)?(?:song|music|video|track)|next|previous|(?:mute|unmute)(?:\s+(?:the\s+)?(?:sound|audio|volume))?|(volume\s+up|volume\s+down|increase\s+volume|decrease\s+volume|louder|quieter))[.!?]*$",
+    re.I,
+)
+_PLAY_YOUTUBE_RE = re.compile(
+    r"^(?:(?:open|go\s+to)\s+(?:https?://)?(?:www\.)?youtube(?:\.com)?\s+(?:and|in|on)\s+)?play\s+(.+?)(?:\s+(?:on|in)\s+(?:youtube(?:\.com)?|chrome|google chrome|edge|firefox))*[.!?]*$",
+    re.I,
+)
+_YOUTUBE_SEARCH_RE = re.compile(
+    r"^(?:search(?:\s+for)?|find|look\s+up)\s+(.+?)\s+(?:on|in)\s+youtube(?:\.com)?(?:\s+(?:on|in)\s+(chrome|google chrome|edge|microsoft edge|firefox))?[.!?]*$",
+    re.I,
+)
+_SEARCH_RE = re.compile(
+    r"^(?:search|google)(?:\s+for)?\s+(.+?)(?:\s+(?:on|in)\s+(chrome|google chrome|edge|microsoft edge|firefox|browser))?[.!?]*$",
+    re.I,
+)
+_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|yo|sup|good\s+(?:morning|afternoon|evening)|how\s+are\s+you)(?:\s+atlas)?[.!?]*$",
+    re.I,
+)
+_OPEN_FULL_REPLY_RE = re.compile(
+    r"^(?:(?:show|so|open|view|read|see|display|expand)\s+)?"
+    r"(?:it\s+|this\s+|that\s+|me\s+|the\s+)?"
+    r"(?:(?:in|into)\s+)?(?:a\s+|the\s+)?"
+    r"(?:full|complete|whole|detailed|expanded)\s+"
+    r"(?:view|reply|answer|response|plan|text|message|screen|page|card|mode)"
+    r"(?:\s+(?:please|now))?[.!?]*$"
+    r"|^(?:open|show|expand|view)\s+(?:this|that|it|the\s+reply|full|details|in\s+full)(?:\s+(?:please|now))?[.!?]*$",
+    re.I,
+)
+_ATLAS_SELF_CHECK_RE = re.compile(
+    r"^(?:is\s+everything(?:\s+internally)?\s+working(?:\s+fine)?(?:\s+in\s+you)?|check\s+(?:your\s+)?(?:status|health)|open\s+(?:your\s+screen|atlas\s+dashboard|the\s+dashboard))[.!?]*$",
+    re.I,
+)
+_OTHER_WINDOW_RE = re.compile(
+    r"^(?:switch|go|open|move|flip)\s+(?:to\s+)?(?:the\s+)?(?:another|other|second|next)\s+(?:window|screen|tab)(?:\s+(?:of|in|for)\s+(.+?))?[.!?]*$",
+    re.I,
+)
+_SWITCH_RE = re.compile(r"^(?:switch|focus|go|return)\s+(?:(?:back|over)\s+)?(?:to\s+)?(.+?)[.!?]*$", re.I)
+_SEARCH_CURRENT_TAB_RE = re.compile(
+    r"^(?:now\s+)?(?:search|play|find)\s+(?:the\s+|this\s+|for\s+)?(?:song\s+|video\s+)?(?:on|in)\s+(?:this\s+|the\s+)?(?:current\s+|active\s+|same\s+)?(?:tab|page|youtube)[,:]?\s+(.+?)[.!?]*$"
+    r"|^(?:now\s+)?(?:search|play|find)\s+(.+?)\s+(?:on|in)\s+(?:this\s+|the\s+)?(?:current\s+|active\s+|same\s+)?tab[.!?]*$",
+    re.I,
+)
+_CLOSE_WIN_RE = re.compile(
+    r"^close\s+(?:the\s+|this\s+|currently\s+open\s+|current\s+){0,2}(.+?)(?:\s+(?:window|app|tab))?[.!?]*$",
+    re.I,
+)
+_EXISTING_OPEN_RE = re.compile(
+    r"^(?:i\s+mean\s+)?(?:open|switch\s+to|focus)\s+(?:the\s+)?(?:existing\s+)?(.+?)\s+(?:existing|already\s+open|opened?)(?:\s+(?:window|app|tab))?[.!?]*$",
+    re.I,
+)
+_LIST_WINDOWS_RE = re.compile(r"^(?:list|show)\s+(?:open\s+)?windows?$", re.I)
+_LIST_DIR_RE = re.compile(r"^(?:list|show)\s+(?:files|folder|dir|directory)(?:\s+in)?\s+(.+)$", re.I)
+
+
+@dataclass
+class ChatMessage:
+    role: str  # user | assistant | system
+    text: str
+    ts: float = field(default_factory=time.time)
+    task_id: int | None = None
+    source: str = "local"  # local | brain | error
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "text": scrub_typed(redact(self.text)),
+            "ts": self.ts,
+            "task_id": self.task_id,
+            "source": self.source,
+        }
+
+
+class DesktopService:
+    """Stateful coordinator backing the loopback desktop HTTP/WS API."""
+
+    def __init__(
+        self,
+        *,
+        memory_path: str | Path | None = None,
+        pairing_path: str | Path | None = None,
+        config: Config | None = None,
+        tts_spec: str | None = None,
+        stt_spec: str | None = None,
+        recorder: Recorder | None = None,
+        use_credentials_vault: bool | None = None,
+        windows_client_bin: Path | None = None,
+        context_engine: ContextEngine | None = None,
+    ) -> None:
+        self.cfg = config or load_config()
+        data_dir = Path(self.cfg.data_dir).expanduser()
+        if memory_path is None:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            memory_path = data_dir / "memory.sqlite"
+        if pairing_path is None:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            pairing_path = data_dir / "pairing.sqlite"
+        self.memory = MemoryStore(memory_path)
+        self.pairing = PairingRegistry(pairing_path)
+        self.use_vault = (sys.platform == "win32") if use_credentials_vault is None else use_credentials_vault
+        self.windows_client_bin = find_windows_client() if windows_client_bin is None else windows_client_bin
+        self.mode: str = "dry-run"
+        self.target_app: str = ""
+        self._prefs_path: Path = data_dir / "desktop_prefs.json"
+        self.allow_desktop_control: bool = self._load_control_pref()
+
+        self.provider: str = "fake:demo"
+        if self.cfg.api_key("groq") or self._vault_has("GROQ_API_KEY"):
+            self.provider = f"groq-agent:{DEFAULT_GROQ_MODEL}"
+        elif self.cfg.api_key("gemini") or self._vault_has("GEMINI_API_KEY"):
+            self.provider = "gemini:gemini-3.1-flash-lite"
+
+        self.stt_spec: str = stt_spec if stt_spec is not None else self._pick_default_stt()
+        self.last_stt_used: str = self.stt_spec
+        self._stt_cooldowns: dict[str, float] = {}
+        self.stt_language: str = self.cfg.stt_language or "en"
+        self.mic_device: int | None = None
+        self.hotkey_status: str = "off"
+        self.handsfree_state: str = "stopped"
+        self.handsfree_text: str = ""
+        self.voice_paused: bool = False
+        self._shutdown_cb: Any = None
+        self._recorder: Recorder = recorder if recorder is not None else SoundDeviceRecorder()
+        self._handsfree: HandsFreeVoiceLoop | None = None
+        self._handsfree_listener: Any = None
+        self._overlay_listener: Any = None
+        self._pending_approval: PendingApproval | None = None
+        self.context: ContextEngine = context_engine if context_engine is not None else ContextEngine()
+        self.last_intent_log: dict[str, Any] | None = None
+        self.agent = AgentCore(
+            self.memory,
+            self.cfg,
+            groq_model=DEFAULT_GROQ_MODEL,
+            request_approval=self._wait_for_approval,
+            on_control_required=self._notify_control_required,
+            context_engine=self.context,
+        )
+        self._last_overlay_status: dict[str, Any] = {"visible": False, "state": "idle", "text": ""}
+        self._last_full_view: dict[str, Any] | None = None
+        # Pre-warm Start Apps cache so "open whatsapp" responds in milliseconds (not 4.8 s).
+        windows_ops.warm_app_catalog()
+
+        self.tts_spec: str = tts_spec if tts_spec is not None else ("windows" if sys.platform == "win32" else "off")
+        self.tts_enabled: bool = False
+        self.tts_voice: str = ""
+        self.tts_speed: float = 1.0
+        self._tts: TTS = make_tts(self.tts_spec, self.cfg, voice=self.tts_voice, speed=self.tts_speed)
+
+        self._next_task_id = 1
+        self._tasks: dict[int, TaskExecution] = {}
+        self._task_order: deque[int] = deque(maxlen=50)
+        self._active_task_id: int | None = None
+        self._active_job: asyncio.Task[None] | None = None
+        self._messages: deque[ChatMessage] = deque(maxlen=200)
+        self._last_error: str = ""
+
+    def _load_control_pref(self) -> bool:
+        if not self.use_vault:
+            return False
+        try:
+            import json
+
+            if self._prefs_path.is_file():
+                data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+                return bool(data.get("allow_desktop_control", False))
+        except Exception:
+            pass
+        return False
+
+    def _save_control_pref(self) -> None:
+        if not self.use_vault:
+            return
+        try:
+            import json
+
+            self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            self._prefs_path.write_text(json.dumps({"allow_desktop_control": self.allow_desktop_control}), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _pick_default_stt(self) -> str:
+        if os.environ.get("GROQ_API_KEY") or self._vault_has("GROQ_API_KEY"):
+            return "groq:whisper-large-v3-turbo"
+        if os.environ.get("OPENAI_API_KEY") or self._vault_has("OPENAI_API_KEY"):
+            return "openai:gpt-4o-mini-transcribe"
+        if os.environ.get("GEMINI_API_KEY") or self._vault_has("GEMINI_API_KEY"):
+            return "gemini:gemini-3.1-flash-lite"
+        return "off"
+
+    # ---- Voice input (explicit click-to-talk, works in every browser) ----
+    def start_mic(self) -> dict[str, Any]:
+        if self.stt_spec == "off":
+            raise RuntimeError("No STT key configured. Add GROQ_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY in Settings.")
+        self.stop_speaking()  # barge-in
+        self._recorder.start()
+        return {"listening": True, "stt": self.stt_spec}
+
+    def _stt_candidates(self) -> list[str]:
+        if self.stt_spec.startswith("fake:"):
+            return [self.stt_spec]
+        ordered: list[str] = [self.stt_spec]
+        if os.environ.get("GROQ_API_KEY") or self._vault_has("GROQ_API_KEY"):
+            for m in ("groq:whisper-large-v3-turbo", "groq:whisper-large-v3"):
+                if m not in ordered:
+                    ordered.append(m)
+        if os.environ.get("GEMINI_API_KEY") or self._vault_has("GEMINI_API_KEY"):
+            for gm in ("gemini:gemini-3.1-flash-lite", "gemini:gemini-flash-lite-latest", "gemini:gemini-3-flash-preview"):
+                if gm not in ordered:
+                    ordered.append(gm)
+        if os.environ.get("OPENAI_API_KEY") or self._vault_has("OPENAI_API_KEY"):
+            if "openai:gpt-4o-mini-transcribe" not in ordered:
+                ordered.append("openai:gpt-4o-mini-transcribe")
+        try:
+            from ..audio import local_speech
+
+            local_spec = local_speech.downloaded()
+            if local_spec and local_spec not in ordered:
+                ordered.append(local_spec)
+        except Exception:
+            pass
+        now = time.monotonic()
+        active = [s for s in ordered if self._stt_cooldowns.get(s, 0.0) <= now]
+        return active or ordered[-1:]
+
+    def set_shutdown_callback(self, cb: Any) -> None:
+        self._shutdown_cb = cb
+
+    async def _transcribe_with_fallback(self, pcm: bytes, rate: int, *, prompt: str | None = None) -> tuple[str, str, float]:
+        self.hydrate_vault_keys()
+        self.cfg.stt_language = "" if self.stt_language == "auto" else self.stt_language
+        last_exc: Exception | None = None
+        for spec in self._stt_candidates():
+            stt = make_stt(spec, self.cfg)
+            if hasattr(stt, "prompt") and getattr(stt, "vendor", "") in ("groq", "openai"):
+                stt.prompt = prompt if prompt is not None else STT_VOCAB_PROMPT
+            t0 = time.perf_counter()
+            try:
+                raw_text = await stt.transcribe(pcm, rate)
+                ms = round((time.perf_counter() - t0) * 1000, 1)
+                self.last_stt_used = spec
+                return raw_text, spec, ms
+            except Exception as exc:
+                msg = str(exc)
+                if "429" in msg or "503" in msg:
+                    cooldown = 300.0
+                    low = msg.lower()
+                    if "requests per day" in low or "rpd" in low:
+                        cooldown = 1800.0
+                    elif m := re.search(r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", msg, re.I):
+                        if any(m.groups()):
+                            cooldown = max(
+                                30.0,
+                                min(3600.0, float(m.group(1) or 0) * 3600 + float(m.group(2) or 0) * 60 + float(m.group(3) or 0)),
+                            )
+                    self._stt_cooldowns[spec] = time.monotonic() + cooldown
+                    last_exc = exc
+                    continue
+                raise
+        raise last_exc or RuntimeError("All STT providers hit rate limits.")
+
+    async def transcribe_pcm(self, pcm: bytes, rate: int, *, submit: bool = True) -> dict[str, Any]:
+        """Transcribe raw PCM16 audio via configured STT with 429 fallback and optionally execute."""
+        if len(pcm) < 3200:
+            return {"transcript": "", "stt": self.stt_spec, "stt_ms": 0.0, "skipped": "too_short"}
+        level_db = rms_dbfs(pcm)
+        min_db = -40.0 if self.voice_paused else -42.0
+        if level_db < min_db:
+            return {"transcript": "", "stt": self.stt_spec, "stt_ms": 0.0, "skipped": "silence", "rms_db": round(level_db, 1)}
+        prompt = _WAKE_STT_PROMPT if self.voice_paused else None
+        raw_text, used_spec, stt_ms = await self._transcribe_with_fallback(pcm, rate, prompt=prompt)
+        transcript = clean_transcript(raw_text)
+        out: dict[str, Any] = {"transcript": transcript, "stt": used_spec, "stt_ms": stt_ms}
+        if submit and transcript:
+            # Strip leading "ATLAS, ..." wake prefix so "ATLAS, open Chrome" executes immediately
+            # instead of treating "ATLAS" as a standalone wake turn.
+            if (wm := _LEADING_WAKE_PREFIX_RE.match(transcript)) is not None:
+                stripped = (wm.group(1) or wm.group(2) or "").strip()
+                if stripped and not stripped.casefold().startswith(("wake up", "start listening")):
+                    self.voice_paused = False
+                    transcript = stripped
+            if self._pending_approval is not None:
+                decision = parse_voice_approval(transcript)
+                if decision is not None:
+                    resolved = self.resolve_approval(decision)
+                    out["approval"] = resolved
+                    return out
+            if self._has_active_task() and _CANCEL_TASK_RE.match(transcript):
+                cancelled = self.cancel_active_task_only("Cancelled by voice command")
+                out["cancelled"] = cancelled
+                self._emit_overlay("ok", "Cancelled ongoing task — speak next command.", force=True)
+                return out
+            if self.voice_paused:
+                if _CLOSE_ATLAS_RE.match(transcript):
+                    out["command"] = await self.submit_command(transcript)
+                    return out
+                if _VOICE_WAKE_RE.match(transcript):
+                    self.voice_paused = False
+                    self._emit_overlay("listening", "Listening… speak naturally (Ctrl+Alt+Space to stop)", force=True)
+                    out["woke"] = True
+                    return out
+                # Keep amber Paused pill visible and clear about what wake word to use.
+                self._emit_overlay("paused", "Paused — say 'ATLAS' or 'Start' (Ctrl+Alt+Space to exit mic)", force=True)
+                out["skipped"] = "paused"
+                return out
+            out["command"] = await self.submit_command(transcript)
+        return out
+
+    def _has_active_task(self) -> bool:
+        if self._active_task_id is None:
+            return False
+        task = self._tasks.get(self._active_task_id)
+        return task is not None and not task.is_terminal
+
+    def _cleanup_stale_active_task(self) -> None:
+        if self._active_task_id is None:
+            return
+        cur = self._tasks.get(self._active_task_id)
+        if cur is None or cur.is_terminal:
+            return
+        orphaned_approval = cur.state == TaskState.WAITING_FOR_APPROVAL and self._pending_approval is None
+        timed_out = False
+        try:
+            cur.check_timeout()
+        except Exception:
+            timed_out = True
+        if orphaned_approval or timed_out:
+            self.cancel_active_task_only("Auto-cancelled stale task")
+
+    def cancel_active_task_only(self, reason: str = "Cancelled by user") -> dict[str, Any] | None:
+        """Cancel the ongoing task (and any pending approval) while keeping hands-free listening live."""
+        self.stop_speaking()
+        if self._pending_approval is not None:
+            pending, self._pending_approval = self._pending_approval, None
+            if hasattr(pending, "approved"):
+                pending.approved = False
+            if hasattr(pending, "event"):
+                pending.event.set()
+        if self._active_job and not self._active_job.done():
+            self._active_job.cancel()
+        if self._handsfree is not None:
+            self._handsfree.interrupt_turn()
+        if self._active_task_id is None:
+            return None
+        task = self._tasks.get(self._active_task_id)
+        if task and not task.is_terminal:
+            task.cancel(reason)
+            self._messages.append(ChatMessage("system", f"Task #{task.task_id} cancelled.", task_id=task.task_id))
+            self._emit_overlay("ok", f"Cancelled task #{task.task_id}.", force=True)
+            return task.to_dict()
+        return None
+
+    async def _handle_voice_approval(self, pcm: bytes, rate: int) -> None:
+        if len(pcm) < 3200 or rms_dbfs(pcm) < -42.0:
+            return
+        pending = self._pending_approval
+        prompt = _APPROVAL_STT_PROMPT if pending is not None else _INTERRUPT_STT_PROMPT
+        try:
+            raw_text, _spec, _ms = await self._transcribe_with_fallback(pcm, rate, prompt=prompt)
+        except Exception as exc:
+            if pending is not None and self._pending_approval is pending:
+                self._emit_overlay("approval", f"Voice check failed ({str(exc)[:60]}) — click Approve/Deny")
+            return
+        transcript = clean_transcript(raw_text)
+        if not transcript:
+            return
+        if pending is not None and self._pending_approval is pending:
+            decision = parse_voice_approval(transcript)
+            if decision is not None:
+                self.resolve_approval(decision)
+                return
+            short = transcript[:32]
+            self._emit_overlay("approval", f"Heard {short!r} — say 'Approve' or 'Deny' ({pending.summary})")
+            return
+        is_thinking = self._has_active_task() or (self._handsfree is not None and self._handsfree.is_busy)
+        if not is_thinking:
+            return
+        stripped = ""
+        if (wm := _LEADING_WAKE_PREFIX_RE.match(transcript)) is not None:
+            candidate = (wm.group(1) or wm.group(2) or "").strip()
+            if candidate and not candidate.casefold().startswith(("wake up", "start listening")):
+                stripped = candidate
+        if stripped and not _CANCEL_TASK_RE.match(stripped) and not _VOICE_WAKE_RE.match(stripped):
+            self.cancel_active_task_only("Interrupted by voice")
+            self.voice_paused = False
+            self._emit_overlay("thinking", f"Interrupted — running: {stripped}", force=True)
+            if self._handsfree is not None and self._handsfree.active:
+                async def _run_followup() -> str:
+                    res = await self.submit_command(stripped)
+                    return str(res.get("reply") or "")
+                self._handsfree.replace_turn(_run_followup)
+            else:
+                self.start_command_async(stripped)
+            return
+        if _CANCEL_TASK_RE.match(transcript) or _VOICE_WAKE_RE.match(transcript) or _LEADING_WAKE_PREFIX_RE.match(transcript):
+            self.cancel_active_task_only("Interrupted by voice")
+            self.voice_paused = False
+            self._emit_overlay("listening", "Interrupted — listening for your command…", force=True)
+
+    def start_handsfree(self, loop: asyncio.AbstractEventLoop, on_state: Any = None) -> dict[str, Any]:
+        """Start continuous Skydive-style hands-free voice loop (explicit opt-in)."""
+        if self.stt_spec == "off":
+            raise RuntimeError("No STT key configured. Add GROQ_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY in Settings.")
+        self.stop_speaking()  # barge-in
+        self._recorder.cancel()
+        if self._handsfree is not None and self._handsfree.active:
+            return {"handsfree": True, "state": self.handsfree_state}
+        self._handsfree_listener = on_state
+
+        def _handle_state(state: str, text: str) -> None:
+            self.handsfree_state = state
+            self.handsfree_text = text
+            if self._handsfree_listener is not None:
+                self._handsfree_listener(state, text)
+
+        async def _on_utterance(pcm: bytes, rate: int) -> str:
+            res = await self.transcribe_pcm(pcm, rate, submit=True)
+            if res.get("skipped") or res.get("woke"):
+                return ""
+            if not res.get("transcript"):
+                return ""
+            if self.voice_paused:
+                return ""
+            return str((res.get("command") or {}).get("reply") or res["transcript"])
+
+        hf = HandsFreeVoiceLoop(
+            on_utterance=_on_utterance,
+            on_state=_handle_state,
+            is_waiting_approval=lambda: (
+                self._pending_approval is not None
+                or self._has_active_task()
+                or not self.voice_paused
+            ),
+            on_approval_utterance=self._handle_voice_approval,
+            is_paused=lambda: self.voice_paused,
+            device=self.mic_device,
+            hangover_ms=850,
+        )
+        hf.start(loop)
+        self._handsfree = hf
+        return {"handsfree": True, "stt": self.stt_spec}
+
+    def stop_handsfree(self) -> dict[str, Any]:
+        if self._handsfree is not None:
+            self._handsfree.stop()
+            self._handsfree = None
+        self.voice_paused = False
+        self.handsfree_state = "stopped"
+        self.handsfree_text = ""
+        return {"handsfree": False}
+
+    @property
+    def handsfree_active(self) -> bool:
+        return self._handsfree is not None and self._handsfree.active
+
+    def cancel_mic(self) -> dict[str, Any]:
+        self._recorder.cancel()
+        self.stop_handsfree()
+        return {"listening": False, "handsfree": False}
+
+    def set_overlay_listener(self, listener: Any) -> None:
+        self._overlay_listener = listener
+
+    def _emit_overlay(self, state: str, text: str, *, force: bool = False) -> None:
+        self._last_overlay_status = {"visible": state != "hide" and state != "stopped", "state": state, "text": text}
+        listener = self._overlay_listener
+        if listener is not None:
+            try:
+                listener(state, text, force)
+            except TypeError:
+                listener(state, text)
+            except Exception:
+                pass
+
+    def _notify_control_required(self, summary: str) -> None:
+        self._emit_overlay("control_off", summary)
+
+    async def _wait_for_approval(self, task: TaskExecution, tool_name: str, summary: str, args: dict[str, Any]) -> bool:
+        ev = asyncio.Event()
+        pending = PendingApproval(task_id=task.task_id, tool_name=tool_name, summary=summary, args=args, event=ev)
+        self._pending_approval = pending
+        self._emit_overlay("approval", f"Approve? {summary} (say 'Approve' or 'Deny')")
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=120.0)
+            return pending.approved
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            if self._pending_approval is pending:
+                self._pending_approval = None
+                self._emit_overlay("thinking", "Continuing…" if pending.approved else "Action denied")
+
+    def resolve_approval(self, approved: bool) -> dict[str, Any] | None:
+        pending = self._pending_approval
+        if pending is None:
+            return None
+        pending.approved = bool(approved)
+        pending.event.set()
+        return {"task_id": pending.task_id, "approved": pending.approved, "summary": pending.summary}
+
+    def list_microphones(self) -> list[dict[str, Any]]:
+        return list_input_devices()
+
+    async def stop_mic_and_transcribe(self, *, submit: bool = False) -> dict[str, Any]:
+        pcm = self._recorder.stop()
+        if len(pcm) < 3200:  # < 100 ms at 16 kHz PCM16
+            return {"listening": False, "transcript": "", "stt": self.stt_spec, "stt_ms": 0.0, "skipped": "too_short"}
+        # Silence gate: stops Groq Whisper hallucinating "Thank you." on silence/noise.
+        level_db = rms_dbfs(pcm)
+        if level_db < -42.0:
+            return {
+                "listening": False,
+                "transcript": "",
+                "stt": self.stt_spec,
+                "stt_ms": 0.0,
+                "skipped": "silence",
+                "rms_db": round(level_db, 1),
+            }
+        raw_text, used_spec, stt_ms = await self._transcribe_with_fallback(pcm, self._recorder.rate)
+        transcript = clean_transcript(raw_text)
+        result: dict[str, Any] = {
+            "listening": False,
+            "transcript": transcript,
+            "stt": used_spec,
+            "stt_ms": stt_ms,
+        }
+        if submit and transcript:
+            result["command"] = await self.submit_command(transcript)
+        return result
+
+    # ---- Credentials (never expose values) ----
+    def _vault_has(self, name: str) -> bool:
+        if not self.use_vault:
+            return False
+        try:
+            return credentials_win.has_secret(name)
+        except Exception:
+            return False
+
+    def _vault_get(self, name: str) -> str | None:
+        if not self.use_vault:
+            return None
+        try:
+            return credentials_win.get_secret(name)
+        except Exception:
+            return None
+
+    def key_statuses(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for name in MANAGED_KEYS:
+            in_env = bool(os.environ.get(name))
+            in_vault = self._vault_has(name)
+            out.append(
+                {
+                    "name": name,
+                    "configured": in_env or in_vault,
+                    "source": "env" if in_env else ("vault" if in_vault else "missing"),
+                }
+            )
+        return out
+
+    def set_key(self, name: str, value: str) -> dict[str, Any]:
+        clean_name = (name or "").strip().upper()
+        if clean_name not in MANAGED_KEYS:
+            raise ValueError(f"unsupported key name {name!r}; allowed: {', '.join(MANAGED_KEYS)}")
+        if not self.use_vault:
+            raise RuntimeError("Windows Credential Manager is unavailable in this environment")
+        credentials_win.set_secret(clean_name, value)
+        # Export into this process environment only so providers pick it up immediately.
+        os.environ[clean_name] = value
+        return {"name": clean_name, "configured": True, "source": "vault"}
+
+    def delete_key(self, name: str) -> dict[str, Any]:
+        clean_name = (name or "").strip().upper()
+        if clean_name not in MANAGED_KEYS:
+            raise ValueError(f"unsupported key name {name!r}")
+        removed = False
+        if self.use_vault:
+            removed = credentials_win.delete_secret(clean_name)
+        return {"name": clean_name, "removed": removed, "configured": bool(os.environ.get(clean_name))}
+
+    def hydrate_vault_keys(self) -> None:
+        """Load missing keys from Windows Credential Manager into this process env."""
+        if not self.use_vault:
+            return
+        for name in MANAGED_KEYS:
+            if not os.environ.get(name):
+                val = self._vault_get(name)
+                if val:
+                    os.environ[name] = val
+
+    # ---- Status & Settings ----
+    def status(self) -> dict[str, Any]:
+        active = self._tasks.get(self._active_task_id) if self._active_task_id is not None else None
+        native = self.windows_client_bin is not None and self.windows_client_bin.is_file()
+        return {
+            "platform": sys.platform,
+            "assistant_state": active.state.value if active and not active.is_terminal else TaskState.IDLE.value,
+            "mode": self.mode,
+            "allowed_modes": list(ALLOWED_MODES),
+            "target_app": self.target_app,
+            "windows_backend": {
+                "kind": "native-rust" if native else "python-mss",
+                "available": native,
+                "path": str(self.windows_client_bin) if native else "",
+                "password_manager_blackout": native,
+            },
+            "provider": self.provider,
+            "providers": list(SUPPORTED_PROVIDERS),
+            "allow_desktop_control": self.allow_desktop_control,
+            "stt": {
+                "backend": self.stt_spec,
+                "language": self.stt_language,
+                "mic_device": self.mic_device,
+                "hotkey": self.hotkey_status,
+                "listening": self._recorder.active or self.handsfree_active,
+                "handsfree": self.handsfree_active,
+                "handsfree_state": self.handsfree_state,
+                "handsfree_text": self.handsfree_text,
+            },
+            "pending_approval": (
+                {
+                    "task_id": self._pending_approval.task_id,
+                    "tool_name": self._pending_approval.tool_name,
+                    "summary": self._pending_approval.summary,
+                }
+                if self._pending_approval is not None
+                else None
+            ),
+            "tts": {
+                "backend": self.tts_spec,
+                "enabled": self.tts_enabled,
+                "voice": self.tts_voice,
+                "speed": self.tts_speed,
+            },
+            "active_task_id": active.task_id if active and not active.is_terminal else None,
+            "memory_count": len(self.memory.list()),
+            "last_intent": self.last_intent_log,
+            "last_error": redact(self._last_error) if self._last_error else "",
+            "keys": self.key_statuses(),
+        }
+
+    def update_settings(self, data: dict[str, Any]) -> dict[str, Any]:
+        if "provider" in data:
+            prov = str(data["provider"]).strip()
+            if not prov or ":" not in prov:
+                raise ValueError("provider must look like 'vendor:model' (e.g. fake:demo)")
+            self.provider = prov
+            if prov.startswith("groq-agent:"):
+                self.agent.groq_model = prov.split(":", 1)[1]
+        if "stt_language" in data:
+            lang = str(data["stt_language"]).strip().lower() or "auto"
+            self.stt_language = lang
+            self.cfg.stt_language = "" if lang == "auto" else lang
+        if "mic_device" in data:
+            val = data["mic_device"]
+            self.mic_device = None if val in (None, "", "default") else int(val)
+            self._recorder.set_device(self.mic_device)
+            if self._handsfree is not None:
+                self._handsfree.set_device(self.mic_device)
+        if "mode" in data:
+            mode = str(data["mode"]).strip().lower()
+            if mode not in ALLOWED_MODES:
+                raise ValueError(f"unsupported mode {mode!r}; allowed: {', '.join(ALLOWED_MODES)} (drive requires consent dialog)")
+            self.mode = mode
+        if "target_app" in data:
+            self.target_app = str(data["target_app"]).strip()
+        if "allow_desktop_control" in data:
+            self.allow_desktop_control = bool(data["allow_desktop_control"])
+            self.agent.allow_desktop_control = self.allow_desktop_control
+            self._save_control_pref()
+        if self.mode == "background" and not self.target_app:
+            self.mode = "dry-run"
+            raise ValueError("background mode requires a target app (e.g. notepad or CalculatorApp)")
+        if "tts_enabled" in data:
+            self.tts_enabled = bool(data["tts_enabled"])
+        if "tts_voice" in data:
+            self.tts_voice = str(data["tts_voice"]).strip()
+            self._tts.voice = self.tts_voice
+        if "tts_speed" in data:
+            self.tts_speed = clamp_speed(float(data["tts_speed"]))
+            self._tts.speed = self.tts_speed
+        if "tts_spec" in data:
+            spec = str(data["tts_spec"]).strip() or "off"
+            old = self._tts
+            self._tts = make_tts(spec, self.cfg, voice=self.tts_voice, speed=self.tts_speed)
+            self.tts_spec = spec
+            if isinstance(old, WindowsSystemSpeechTTS):
+                old.close()
+        return self.status()
+
+    # ---- TTS ----
+    def list_voices(self) -> list[str]:
+        if isinstance(self._tts, WindowsSystemSpeechTTS):
+            return self._tts.list_voices()
+        if self._tts.voice:
+            return [self._tts.voice]
+        return []
+
+    async def speak(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        await self._tts.speak(cleaned)
+
+    def stop_speaking(self) -> None:
+        self._tts.stop()
+
+    # ---- Messages & Tasks ----
+    def messages(self) -> list[dict[str, Any]]:
+        return [m.to_dict() for m in self._messages]
+
+    def clear_messages(self) -> int:
+        n = len(self._messages)
+        self._messages.clear()
+        self.memory.clear_short_term()
+        return n
+
+    def tasks(self) -> list[dict[str, Any]]:
+        return [self._tasks[tid].to_dict() for tid in reversed(self._task_order) if tid in self._tasks]
+
+    def clear_completed_tasks(self) -> int:
+        keep: list[int] = []
+        removed = 0
+        for tid in self._task_order:
+            t = self._tasks.get(tid)
+            if t and t.is_terminal:
+                self._tasks.pop(tid, None)
+                removed += 1
+            elif t:
+                keep.append(tid)
+        self._task_order = deque(keep, maxlen=50)
+        return removed
+
+    def _new_task(self, description: str) -> TaskExecution:
+        tid = self._next_task_id
+        self._next_task_id += 1
+        task = TaskExecution(task_id=tid, description=description)
+        self._tasks[tid] = task
+        self._task_order.append(tid)
+        self._active_task_id = tid
+        return task
+
+    def cancel_active(self, reason: str = "Cancelled by user") -> dict[str, Any] | None:
+        self.stop_speaking()
+        self.stop_handsfree()
+        if self._pending_approval is not None:
+            self._pending_approval.approved = False
+            self._pending_approval.event.set()
+        if self._active_job and not self._active_job.done():
+            self._active_job.cancel()
+        if self._active_task_id is None:
+            return None
+        task = self._tasks.get(self._active_task_id)
+        if task and not task.is_terminal:
+            task.cancel(reason)
+            self._messages.append(ChatMessage("system", f"Task #{task.task_id} cancelled.", task_id=task.task_id))
+            return task.to_dict()
+        return None
+
+    async def submit_command(self, text: str) -> dict[str, Any]:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("command cannot be empty")
+        self._cleanup_stale_active_task()
+        if self._has_active_task() and _CANCEL_TASK_RE.match(cleaned):
+            cancelled = self.cancel_active_task_only("Cancelled by user")
+            msg = f"Cancelled task #{cancelled['task_id']}." if cancelled else "No active task to cancel."
+            return {"task": cancelled, "reply": msg}
+        if self._active_task_id is not None:
+            cur = self._tasks.get(self._active_task_id)
+            if cur and not cur.is_terminal:
+                raise RuntimeError(f"task #{cur.task_id} is still running; cancel it first")
+
+        self._last_error = ""
+        task = self._new_task(cleaned)
+        self._messages.append(ChatMessage("user", cleaned, task_id=task.task_id))
+        try:
+            self.memory.add_short_term("user", cleaned)
+        except MemoryError:
+            pass
+
+        task.transition(TaskState.PLANNING, "analyzing request")
+        # Fast path 1: zero-latency deterministic local commands.
+        handled = await self._try_local_command(cleaned, task)
+        if handled is not None:
+            reply, source = handled
+            self._finish_reply(task, reply, source)
+            return {"task": task.to_dict(), "reply": reply}
+
+        # Fast path 2: warm multi-step tool-calling agent (Groq ~320-410 ms + on-demand Gemini Vision + optional Desktop Control).
+        if self.provider.startswith("groq-agent:") and self.mode == "dry-run":
+            self.hydrate_vault_keys()
+            self.agent.groq_model = self.provider.split(":", 1)[1]
+            self.agent.allow_desktop_control = self.allow_desktop_control
+            if self.agent.available():
+                try:
+                    reply, metrics = await self.agent.run(cleaned, task)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    err = redact(str(exc))
+                    self._last_error = err
+                    if not task.is_terminal:
+                        task.fail(err)
+                    self._finish_reply(task, f"Error: {err}", "error")
+                    return {"task": task.to_dict(), "reply": f"Error: {err}"}
+                source = f"agent ({metrics.get('model', '')} · {metrics.get('total_ms', 0):.0f} ms)"
+                self._finish_reply(task, reply, source)
+                return {"task": task.to_dict(), "reply": reply, "metrics": metrics}
+
+        # Fallback: native Freefall Rust client (`freefall-windows.exe`) or Python dry-run CLI.
+        reply = await self._run_brain_dry_run(cleaned, task)
+        self._finish_reply(task, reply, "brain")
+        return {"task": task.to_dict(), "reply": reply}
+
+    def start_command_async(self, text: str) -> dict[str, Any]:
+        """Launch submit_command on the event loop so the UI stays non-blocking during approvals/vision."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            raise ValueError("command cannot be empty")
+        self._cleanup_stale_active_task()
+        if self._has_active_task() and _CANCEL_TASK_RE.match(cleaned):
+            self.cancel_active_task_only("Cancelled by user")
+            return {"accepted": True, "cancelled": True}
+        if self._active_task_id is not None:
+            cur = self._tasks.get(self._active_task_id)
+            if cur and not cur.is_terminal:
+                raise RuntimeError(f"task #{cur.task_id} is still running; cancel it first")
+
+        async def _runner() -> None:
+            try:
+                await self.submit_command(cleaned)
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                self._last_error = redact(str(exc))
+                if self._active_task_id is not None:
+                    t = self._tasks.get(self._active_task_id)
+                    if t and not t.is_terminal:
+                        t.fail(self._last_error)
+                        self._messages.append(ChatMessage("assistant", f"Error: {self._last_error}", task_id=t.task_id, source="error"))
+
+        self._active_job = asyncio.get_running_loop().create_task(_runner())
+        return {"accepted": True}
+
+    def latest_full_view(self) -> dict[str, Any]:
+        """Return the latest structured assistant reply (with optional research cards/image) for /view."""
+        if self._last_full_view is not None:
+            return dict(self._last_full_view)
+        last_assistant = next((m for m in reversed(self._messages) if m.role == "assistant"), None)
+        last_user = next((m for m in reversed(self._messages) if m.role == "user"), None)
+        if last_assistant is None:
+            return {
+                "prompt": "",
+                "reply": "No replies yet. Press Ctrl+Alt+Space and ask ATLAS anything — news, trip plans, or research.",
+                "source": "idle",
+                "ts": time.time(),
+                "task_id": None,
+                "research": None,
+                "image_url": "",
+            }
+        return {
+            "prompt": scrub_typed(redact(last_user.text)) if last_user else "",
+            "reply": scrub_typed(redact(last_assistant.text)),
+            "source": last_assistant.source,
+            "ts": last_assistant.ts,
+            "task_id": last_assistant.task_id,
+            "research": None,
+            "image_url": "",
+        }
+
+    def _finish_reply(self, task: TaskExecution, reply: str, source: str) -> None:
+        self._messages.append(ChatMessage("assistant", reply, task_id=task.task_id, source=source))
+        # Preserve the latest substantive reply (skip overwriting it with "Opened full view.").
+        if task.description and not _OPEN_FULL_REPLY_RE.match(task.description):
+            research = self.agent.last_research if source.startswith("agent") else None
+            image_url = str((research or {}).get("image_url") or "")
+            self._last_full_view = {
+                "prompt": scrub_typed(redact(task.description)),
+                "reply": scrub_typed(redact(reply)),
+                "source": source,
+                "ts": time.time(),
+                "task_id": task.task_id,
+                "research": research,
+                "image_url": image_url,
+            }
+        try:
+            self.memory.add_short_term("assistant", reply)
+        except MemoryError:
+            pass
+        if self.tts_enabled and reply:
+            # Schedule speech without blocking the HTTP response.
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._safe_speak(reply))
+            except RuntimeError:
+                pass
+
+    async def _safe_speak(self, text: str) -> None:
+        try:
+            await self.speak(text)
+        except Exception as exc:
+            self._last_error = f"TTS error: {exc}"
+
+    async def _execute_resolved_intent(self, resolved: Any, ctx: Any, task: TaskExecution) -> tuple[str, str] | None:
+        intent = resolved.intent
+        if resolved.confidence == "ambiguous":
+            msg = f"Multiple matching targets are open ({resolved.target_label}). Which one did you mean?"
+            task.complete(msg)
+            return msg, "context"
+        if resolved.confidence == "unsupported":
+            msg = f"Cannot do that right now: {resolved.reason}."
+            task.complete(msg)
+            return msg, "context"
+
+        if intent in ("media_resume", "media_pause"):
+            desired = "playing" if intent == "media_resume" else "paused"
+            verb = "Resumed" if intent == "media_resume" else "Paused"
+            # Prefer exact Chrome CDP DOM control when available (verifies real paused state!).
+            from . import cdp
+
+            task.transition(TaskState.EXECUTING, f"{verb.lower()} {resolved.target_label}")
+            task.add_action(intent, f"{verb} {resolved.target_label}")
+            task.start_action(intent)
+            used_cdp = False
+            try:
+                tabs = await asyncio.to_thread(cdp.list_tabs)
+                media_tabs = cdp.find_media_tabs(tabs)
+                if media_tabs:
+                    cdp_res = await cdp.set_media_playing(media_tabs[0].ws_url, playing=(intent == "media_resume"))
+                    if cdp_res.get("ok"):
+                        used_cdp = True
+                        verified_state = "playing" if not cdp_res.get("paused") else "paused"
+                        self.context.record_target("media", cdp_res.get("title") or resolved.target_label, app_name="chrome", state=verified_state)
+            except Exception:
+                used_cdp = False
+            if not used_cdp:
+                if resolved.target_hwnd and resolved.target_hwnd != ctx.foreground_hwnd and len(ctx.media_windows) == 1:
+                    try:
+                        await asyncio.to_thread(windows_ops.switch_window, hwnd=resolved.target_hwnd)
+                    except Exception:
+                        pass
+                await asyncio.to_thread(windows_ops.media_control, "play_pause")
+                self.context.record_target(
+                    "media",
+                    resolved.target_label,
+                    app_name=ctx.active_app,
+                    hwnd=resolved.target_hwnd or ctx.foreground_hwnd,
+                    state=desired,
+                )
+            task.mark_completed(intent)
+            via = " (verified via browser DOM)" if used_cdp else ""
+            label = f"{verb} {resolved.target_label}{via}." if resolved.target_label else f"{verb} playback{via}."
+            task.complete(label)
+            return label, "context"
+
+        if intent == "window_close_current":
+            summary = f"Close window: {resolved.target_label}"
+            task.transition(TaskState.WAITING_FOR_APPROVAL, summary)
+            task.add_action("win_close", summary)
+            approved = await self._wait_for_approval(task, "close_app", summary, {"hwnd": resolved.target_hwnd})
+            if not approved:
+                task.transition(TaskState.EXECUTING, "user denied close")
+                task.mark_failed("win_close", "denied by user")
+                task.complete("Cancelled closing window.")
+                return "Cancelled.", "context"
+            task.transition(TaskState.EXECUTING, summary)
+            task.start_action("win_close")
+            await asyncio.to_thread(windows_ops.close_window, hwnd=resolved.target_hwnd)
+            self.context.invalidate()
+            task.mark_completed("win_close")
+            task.complete(f"Closed {resolved.target_label}")
+            return f"Closed {resolved.target_label}.", "context"
+
+        if intent in ("browser_back", "browser_forward", "browser_refresh", "browser_close_tab", "browser_scroll"):
+            if resolved.requires_control and not self.allow_desktop_control:
+                msg = "Enable Desktop Control on the pill to control this browser tab."
+                self._notify_control_required(f"Enable Desktop Control for {intent.replace('_', ' ')}")
+                task.complete(msg)
+                return msg, "context"
+            if resolved.requires_approval:
+                summary = f"Close browser tab: {resolved.target_label}"
+                task.transition(TaskState.WAITING_FOR_APPROVAL, summary)
+                task.add_action(intent, summary)
+                approved = await self._wait_for_approval(task, intent, summary, dict(resolved.params or {}))
+                if not approved:
+                    task.transition(TaskState.EXECUTING, "user denied")
+                    task.mark_failed(intent, "denied by user")
+                    task.complete("Cancelled closing tab.")
+                    return "Cancelled closing tab.", "context"
+            if task.state != TaskState.EXECUTING:
+                task.transition(TaskState.EXECUTING, f"{intent} on {resolved.target_label}")
+            task.add_action(intent, f"{intent.replace('_', ' ')}: {resolved.target_label}")
+            task.start_action(intent)
+            before_fp = await asyncio.to_thread(computer_use.screen_fingerprint)
+            params = resolved.params or {}
+            if intent == "browser_scroll":
+                await asyncio.to_thread(
+                    computer_use.scroll_screen,
+                    str(params.get("direction", "down")),
+                    int(params.get("amount", 6)),
+                )
+            else:
+                await asyncio.to_thread(computer_use.press_combo, str(params.get("combo", "")))
+            changed = await asyncio.to_thread(computer_use.verify_screen_changed, before_fp, wait_s=0.2)
+            self.context.invalidate()
+            task.mark_completed(intent)
+            friendly = {
+                "browser_back": "Went back in browser.",
+                "browser_forward": "Went forward in browser.",
+                "browser_refresh": "Refreshed the page.",
+                "browser_close_tab": f"Closed tab: {resolved.target_label}.",
+                "browser_scroll": f"Scrolled {params.get('direction', 'down')}.",
+            }[intent]
+            if changed is False:
+                friendly += " (Note: screen looked unchanged.)"
+            task.complete(friendly)
+            return friendly, "context"
+
+        return None
+
+    async def _try_local_command(self, text: str, task: TaskExecution) -> tuple[str, str] | None:
+        if m := _OTHER_WINDOW_RE.match(text):
+            q = (m.group(1) or "").strip()
+            # Phonetic normalization for "anti-gravity" -> "antigravity"
+            if re.sub(r"[^a-z0-9]+", "", q.casefold()) == "antigravity":
+                q = "antigravity"
+            try:
+                win = await asyncio.to_thread(windows_ops.switch_other_window, q)
+            except LookupError as exc:
+                task.transition(TaskState.EXECUTING, "switching to another window")
+                task.add_action("win_other", f"Switch to other window '{q}'")
+                task.start_action("win_other")
+                task.mark_failed("win_other", str(exc))
+                task.fail(str(exc))
+                return f"Could not switch: {exc}", "error"
+            task.transition(TaskState.EXECUTING, f"switching to {win.title}")
+            task.add_action("win_other", f"Switch to {win.title}")
+            task.start_action("win_other")
+            task.mark_completed("win_other")
+            task.complete(f"Switched to {win.title}")
+            return f"Switched to {win.title}.", "local"
+
+        if _GREETING_RE.match(text):
+            task.transition(TaskState.EXECUTING, "greeting")
+            task.add_action("greet", "Reply to greeting")
+            task.start_action("greet")
+            task.mark_completed("greet")
+            reply = "Hey! I'm ready — what would you like to do?"
+            task.complete(reply)
+            return reply, "local"
+
+        if _OPEN_FULL_REPLY_RE.match(text):
+            task.transition(TaskState.EXECUTING, "opening full view in Chrome")
+            task.add_action("open_reply", "Open full view in Chrome")
+            task.start_action("open_reply")
+            await asyncio.to_thread(windows_ops.open_url, "http://127.0.0.1:8788/view", browser="chrome")
+            task.mark_completed("open_reply")
+            task.complete("Opened full view in Chrome.")
+            return "Opened full view in Chrome.", "local"
+
+        if _ATLAS_SELF_CHECK_RE.match(text):
+            task.transition(TaskState.EXECUTING, "opening ATLAS dashboard and checking status")
+            task.add_action("self_check", "Open ATLAS dashboard & check health")
+            task.start_action("self_check")
+            await asyncio.to_thread(windows_ops.open_url, "http://127.0.0.1:8788/", browser="chrome")
+            st = self.status()
+            err = st["last_error"] or "none"
+            summary = (
+                f"Everything looks healthy — backend: {st['windows_backend']['kind']}, "
+                f"control: {'ON' if st['allow_desktop_control'] else 'OFF'}, "
+                f"STT: {self.last_stt_used}, last error: {err}."
+            )
+            task.mark_completed("self_check")
+            task.complete(summary)
+            return summary, "local"
+
+        if _CLOSE_ATLAS_RE.match(text):
+            task.transition(TaskState.WAITING_FOR_APPROVAL, "confirm closing ATLAS")
+            task.add_action("exit_atlas", "Close ATLAS completely")
+            approved = await self._wait_for_approval(task, "exit_atlas", "Close ATLAS completely", {})
+            if not approved:
+                task.transition(TaskState.EXECUTING, "user denied exit")
+                task.mark_failed("exit_atlas", "denied by user")
+                task.complete("Kept ATLAS running.")
+                return "Cancelled — ATLAS is still running.", "local"
+            task.transition(TaskState.EXECUTING, "closing ATLAS")
+            task.start_action("exit_atlas")
+            task.mark_completed("exit_atlas")
+            task.complete("Closing ATLAS")
+            if self._shutdown_cb is not None:
+                self._shutdown_cb()
+            return "Goodbye — closing ATLAS.", "local"
+
+        if _VOICE_SLEEP_RE.match(text):
+            self.voice_paused = True
+            self._emit_overlay("paused", "Paused — say 'ATLAS' or 'Start' (Ctrl+Alt+Space to exit mic)")
+            task.transition(TaskState.EXECUTING, "pausing voice listener")
+            task.add_action("voice_pause", "Pause listening")
+            task.start_action("voice_pause")
+            task.mark_completed("voice_pause")
+            task.complete("Paused listening")
+            return "Paused — say 'ATLAS' or 'Start' to wake me.", "local"
+
+        if _VOICE_WAKE_RE.match(text):
+            self.voice_paused = False
+            self._emit_overlay("listening", "Listening… speak naturally (Ctrl+Alt+Space to stop)", force=True)
+            task.transition(TaskState.EXECUTING, "resuming voice listener")
+            task.add_action("voice_wake", "Resume listening")
+            task.start_action("voice_wake")
+            task.mark_completed("voice_wake")
+            task.complete("Listening resumed")
+            return "I'm listening — how can I help?", "local"
+
+        if m := _EXISTING_OPEN_RE.match(text):
+            q = m.group(1).strip()
+            norm_q = re.sub(r"[^a-z0-9]+", "", q.casefold())
+            try:
+                wins = await asyncio.to_thread(windows_ops.list_windows)
+                match = next((w for w in wins if norm_q and norm_q in re.sub(r"[^a-z0-9]+", "", w.title.casefold())), None)
+            except Exception:
+                match = None
+            if match is not None:
+                task.transition(TaskState.EXECUTING, f"focusing '{match.title}'")
+                task.add_action("win_focus", f"Switch to '{match.title}'")
+                task.start_action("win_focus")
+                await asyncio.to_thread(windows_ops.switch_window, hwnd=match.hwnd)
+                task.mark_completed("win_focus")
+                task.complete(f"Focused '{match.title}'")
+                return f"Focused {match.title}.", "local"
+
+        if m := _CLOSE_WIN_RE.match(text):
+            q = m.group(1).strip()
+            low_q = q.casefold()
+            # Skip generic "tab"/"this"/"song" phrases so browser/media tools handle them.
+            if low_q not in ("tab", "this", "it", "song", "music", "video", "atlas") and len(q.split()) <= 3:
+                norm_q = re.sub(r"[^a-z0-9]+", "", low_q)
+                try:
+                    wins = await asyncio.to_thread(windows_ops.list_windows)
+                    matches = [w for w in wins if norm_q and norm_q in re.sub(r"[^a-z0-9]+", "", w.title.casefold())]
+                except Exception:
+                    matches = []
+                if matches:
+                    target = matches[0]
+                    if len(matches) > 1 and sys.platform == "win32":
+                        import ctypes
+
+                        fg = int(ctypes.WinDLL("user32", use_last_error=True).GetForegroundWindow())
+                        target = next((w for w in matches if w.hwnd == fg), matches[0])
+                    summary = f"Close window: {target.title}"
+                    task.transition(TaskState.WAITING_FOR_APPROVAL, summary)
+                    task.add_action("win_close", summary)
+                    approved = await self._wait_for_approval(task, "close_app", summary, {"title": target.title})
+                    if not approved:
+                        task.transition(TaskState.EXECUTING, "user denied close")
+                        task.mark_failed("win_close", "denied by user")
+                        task.complete("Cancelled closing window.")
+                        return "Cancelled.", "local"
+                    task.transition(TaskState.EXECUTING, summary)
+                    task.start_action("win_close")
+                    await asyncio.to_thread(windows_ops.close_window, hwnd=target.hwnd)
+                    task.mark_completed("win_close")
+                    task.complete(f"Closed {target.title}")
+                    return f"Closed {target.title}.", "local"
+
+        if m := _REMEMBER_RE.match(text):
+            key, val = m.group(1).strip(), m.group(2).strip()
+            task.transition(TaskState.EXECUTING, "saving user preference")
+            task.add_action("mem_save", f"Save preference '{key}'")
+            task.start_action("mem_save")
+            try:
+                entry = self.memory.upsert("preference", key, val)
+            except MemoryError as exc:
+                task.mark_failed("mem_save", str(exc))
+                task.fail(str(exc))
+                return f"Could not save memory: {exc}", "error"
+            task.mark_completed("mem_save")
+            task.complete(f"Saved preference '{entry.key}'")
+            return f"Remembered {entry.key}: {entry.value}", "local"
+
+        if _MEDIA_PAUSE_RE.match(text):
+            task.transition(TaskState.EXECUTING, "toggling media playback")
+            task.add_action("media_ctrl", "Pause/resume media")
+            task.start_action("media_ctrl")
+            await asyncio.to_thread(windows_ops.media_control, "play_pause")
+            task.mark_completed("media_ctrl")
+            task.complete("Toggled media playback")
+            return "Paused/resumed playback.", "local"
+
+        if m := _MEDIA_NAV_RE.match(text):
+            low = text.strip().lower().rstrip(".!?")
+            steps = 1
+            if "next" in low or low.startswith("skip"):
+                act, label = "next", "Skipped to next track."
+            elif "prev" in low:
+                act, label = "prev", "Went to previous track."
+            elif "mute" in low:
+                act, label = "mute", "Toggled mute."
+            elif "up" in low or low == "louder":
+                act, label, steps = "volume_up", "Turned volume up.", 4
+            else:
+                act, label, steps = "volume_down", "Turned volume down.", 4
+            task.transition(TaskState.EXECUTING, f"media {act}")
+            task.add_action("media_ctrl", f"Media {act}")
+            task.start_action("media_ctrl")
+            await asyncio.to_thread(windows_ops.media_control, act, steps=steps)
+            task.mark_completed("media_ctrl")
+            task.complete(label)
+            return label, "local"
+
+        # Context-aware intent & reference resolution BEFORE literal regexes like _PLAY_YOUTUBE_RE.
+        # Fixes "Play the current video." searching YouTube for "the current video"!
+        ctx = await asyncio.to_thread(self.context.snapshot)
+        resolved = resolve_intent(text, ctx)
+        if resolved is not None:
+            self.last_intent_log = resolved.to_log_dict()
+            handled_intent = await self._execute_resolved_intent(resolved, ctx, task)
+            if handled_intent is not None:
+                return handled_intent
+
+        if m := _SEARCH_CURRENT_TAB_RE.match(text):
+            raw_q = (m.group(1) or m.group(2) or "").strip()
+            if ctx.is_browser_active and raw_q and self.allow_desktop_control:
+                import urllib.parse
+
+                clean_q = windows_ops.clean_youtube_query(raw_q)
+                if ctx.browser and ctx.browser.site == "youtube":
+                    url = f"https://www.youtube.com/results?search_query={urllib.parse.quote_plus(clean_q)}"
+                    label = f"Searched YouTube in current tab for '{clean_q}'."
+                else:
+                    url = f"https://www.google.com/search?q={urllib.parse.quote_plus(clean_q)}"
+                    label = f"Searched in current tab for '{clean_q}'."
+                task.transition(TaskState.EXECUTING, f"navigating current tab to {clean_q}")
+                task.add_action("cur_tab_search", label)
+                task.start_action("cur_tab_search")
+                nav = await asyncio.to_thread(computer_use.navigate_current_tab, url)
+                self.context.invalidate()
+                task.mark_completed("cur_tab_search")
+                if nav.get("screen_changed") is False:
+                    label += " (Note: screen looked unchanged.)"
+                task.complete(label)
+                return label, "context"
+
+        if m := _PLAY_YOUTUBE_RE.match(text):
+            raw_q = m.group(1).strip()
+            low_q = raw_q.casefold()
+            # Safety guard: never search YouTube literally for "the current song" / "the next song" / "chrome tab".
+            if not any(
+                tok in low_q
+                for tok in (
+                    "current song",
+                    "current video",
+                    "this song",
+                    "this video",
+                    "same song",
+                    "next song",
+                    "previous song",
+                    "prev song",
+                    "chrome tab",
+                    "browser tab",
+                    "crone tap",
+                )
+            ):
+                task.transition(TaskState.EXECUTING, f"playing '{raw_q}' on YouTube")
+                task.add_action("yt_play", f"Play '{raw_q}' on YouTube")
+                task.start_action("yt_play")
+                cleaned_q, url = await asyncio.to_thread(windows_ops.play_youtube, raw_q, browser="chrome")
+                self.context.record_target("media", cleaned_q, app_name="chrome", state="playing")
+                task.mark_completed("yt_play")
+                task.complete(f"Playing '{cleaned_q}' on YouTube")
+                return f"Playing '{cleaned_q}' in Chrome.", "local"
+
+        if m := _YOUTUBE_SEARCH_RE.match(text):
+            q, browser = m.group(1).strip(), (m.group(2) or "chrome").strip()
+            task.transition(TaskState.EXECUTING, f"searching YouTube for '{q}'")
+            task.add_action("yt_search", f"Search YouTube '{q}'")
+            task.start_action("yt_search")
+            url = await asyncio.to_thread(windows_ops.search_youtube, q, browser=browser)
+            task.mark_completed("yt_search")
+            task.complete(f"Opened YouTube search for '{q}'")
+            return f"Opened YouTube search for '{windows_ops.clean_youtube_query(q)}' in Chrome.", "local"
+
+        if m := _SEARCH_RE.match(text):
+            q, browser = m.group(1).strip(), (m.group(2) or "chrome").strip()
+            task.transition(TaskState.EXECUTING, f"searching web for '{q}'")
+            task.add_action("web_search", f"Search '{q}'")
+            task.start_action("web_search")
+            url = await asyncio.to_thread(windows_ops.search_web_browser, q, browser=browser)
+            task.mark_completed("web_search")
+            task.complete(f"Opened search for '{q}'")
+            return f"Opened search for '{q}' ({url}).", "local"
+
+        if m := _OPEN_APP_RE.match(text):
+            query = m.group(1).strip()
+            browser = (m.group(2) or "").strip()
+            # 1. Known site or URL ("open youtube", "open youtube on chrome", "open github.com")
+            if site_url := windows_ops.resolve_site_url(query):
+                task.transition(TaskState.EXECUTING, f"opening {site_url}")
+                task.add_action("url_open", f"Open {site_url}")
+                task.start_action("url_open")
+                opened = await asyncio.to_thread(windows_ops.open_url, site_url, browser=browser)
+                label = f"{query} in {browser}" if browser else query
+                task.mark_completed("url_open")
+                task.complete(f"Opened {label}")
+                return f"Opened {label} ({opened}).", "local"
+            # 2. Only try installed Start Apps for short app-like phrases (1-4 words, no task connectors).
+            words = query.casefold().split()
+            if not browser and 1 <= len(words) <= 4 and not any(w in words for w in ("and", "then", "to", "my", "on", "in")):
+                try:
+                    app = await asyncio.to_thread(windows_ops.open_app, query)
+                except LookupError:
+                    # Not an installed app — stay in PLANNING and forward cleanly to the AI planner.
+                    return None
+                except ValueError as exc:
+                    task.transition(TaskState.EXECUTING, f"launching '{query}'")
+                    task.add_action("app_open", f"Open app '{query}'")
+                    task.start_action("app_open")
+                    task.mark_failed("app_open", str(exc))
+                    task.fail(str(exc))
+                    return f"Could not open app: {exc}", "error"
+                task.transition(TaskState.EXECUTING, f"launching '{query}'")
+                task.add_action("app_open", f"Open app '{query}'")
+                task.start_action("app_open")
+                task.mark_completed("app_open")
+                task.complete(f"Opened {app.name}")
+                return f"Opened {app.name}.", "local"
+            # Compound or conversational request -> let the AI planner handle it.
+            return None
+
+        if _LIST_WINDOWS_RE.match(text):
+            task.transition(TaskState.EXECUTING, "listing open windows")
+            task.add_action("win_list", "List visible windows")
+            task.start_action("win_list")
+            wins = await asyncio.to_thread(windows_ops.list_windows)
+            task.mark_completed("win_list")
+            summary = "\n".join(f"- {w.title}" for w in wins[:15]) or "No visible windows found."
+            task.complete(f"Found {len(wins)} window(s)")
+            return f"Open windows ({len(wins)}):\n{summary}", "local"
+
+        if m := _SWITCH_RE.match(text):
+            raw_q = m.group(1).strip()
+            query = windows_ops.clean_window_query(raw_q)
+            task.transition(TaskState.EXECUTING, f"switching to '{query}'")
+            task.add_action("win_switch", f"Focus window '{query}'")
+            task.start_action("win_switch")
+            try:
+                win = await asyncio.to_thread(windows_ops.switch_window, query)
+            except (ValueError, LookupError) as exc:
+                task.mark_failed("win_switch", str(exc))
+                task.fail(str(exc))
+                return f"Could not switch window: {exc}", "error"
+            task.mark_completed("win_switch")
+            task.complete(f"Switched to {win.title}")
+            return f"Switched to window: {win.title}", "local"
+
+        if m := _LIST_DIR_RE.match(text):
+            path_arg = m.group(1).strip().strip('"').strip("'")
+            task.transition(TaskState.EXECUTING, f"listing '{path_arg}'")
+            task.add_action("dir_list", f"List directory '{path_arg}'")
+            task.start_action("dir_list")
+            try:
+                entries = await asyncio.to_thread(windows_ops.list_directory, path_arg)
+            except OSError as exc:
+                task.mark_failed("dir_list", str(exc))
+                task.fail(str(exc))
+                return f"Could not list directory: {exc}", "error"
+            task.mark_completed("dir_list")
+            body = "\n".join(f"- [{e['kind']}] {e['name']}" for e in entries[:25]) or "(empty)"
+            task.complete(f"Listed {len(entries)} item(s)")
+            return f"Contents of {path_arg} ({len(entries)}):\n{body}", "local"
+
+        return None
+
+    async def _run_brain_dry_run(self, text: str, task: TaskExecution) -> str:
+        """Run via native Rust `freefall-windows.exe` (WGC + UIA + password-manager
+        blackout) when available, falling back to Python CLI dry-run otherwise."""
+        if self.windows_client_bin is not None and self.windows_client_bin.is_file():
+            return await self._run_native_windows_client(text, task)
+
+        if self.mode != "dry-run":
+            err = "background mode requires the compiled native freefall-windows.exe client"
+            task.fail(err)
+            return err
+
+        task.transition(TaskState.EXECUTING, f"running dry-run with {self.provider}")
+        task.add_action("brain_run", f"Dry-run via {self.provider}")
+        task.start_action("brain_run")
+
+        cmd = [
+            sys.executable,
+            "-m",
+            "freefall.cli",
+            "run",
+            "--dry-run",
+            "--provider",
+            self.provider,
+            "--decider",
+            "local",
+            "--max-turns",
+            "1",
+            "--text",
+            text,
+        ]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        except asyncio.CancelledError:
+            task.mark_failed("brain_run", "cancelled")
+            task.cancel("Cancelled by user")
+            raise
+        except asyncio.TimeoutError:
+            task.mark_failed("brain_run", "timed out after 60s")
+            task.fail("brain dry-run timed out after 60s")
+            return "Task timed out after 60 seconds."
+        except Exception as exc:
+            err = redact(str(exc))
+            task.mark_failed("brain_run", err)
+            task.fail(err)
+            return f"Error running Freefall brain: {err}"
+
+        stdout = stdout_b.decode("utf-8", errors="replace")
+        stderr = stderr_b.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            err = redact((stderr.strip() or stdout.strip() or f"exit code {proc.returncode}")[-400:])
+            task.mark_failed("brain_run", err)
+            task.fail(err)
+            return f"Dry-run failed: {err}"
+
+        result_line = ""
+        for line in stdout.splitlines():
+            if "] result: " in line:
+                result_line = line.split("] result: ", 1)[1].strip()
+        if not result_line:
+            lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+            result_line = lines[-1] if lines else "Dry-run completed."
+        task.transition(TaskState.VERIFYING, "summarizing dry-run output")
+        task.mark_completed("brain_run")
+        safe_result = scrub_typed(redact(result_line))
+        task.complete(safe_result)
+        return safe_result
+
+    async def _run_native_windows_client(self, text: str, task: TaskExecution, *, fake: bool = False) -> str:
+        """Execute a task through an owner-authenticated ephemeral brain + `freefall-windows.exe`."""
+        assert self.windows_client_bin is not None
+        label = f"native {self.mode} via {self.provider}"
+        task.transition(TaskState.EXECUTING, label)
+        task.add_action("native_win_run", f"Run freefall-windows ({self.mode})")
+        task.start_action("native_win_run")
+
+        port = _pick_free_port()
+        brain_url = f"ws://127.0.0.1:{port}/v1/session"
+        owner_token = secrets.token_hex(32)
+        brain_env = dict(os.environ)
+        brain_env["FREEFALL_OWNER_TOKEN"] = owner_token
+        client_env = dict(os.environ)
+        client_env["FREEFALL_OWNER_TOKEN"] = owner_token
+        client_env["FREEFALL_OWNER_BRAIN"] = brain_url
+
+        brain_cmd = [
+            sys.executable,
+            "-m",
+            "freefall.cli",
+            "serve",
+            "--port",
+            str(port),
+            "--provider",
+            self.provider,
+            "--decider",
+            "local",
+        ]
+        client_cmd = [
+            str(self.windows_client_bin),
+            "--brain",
+            brain_url,
+            "--mode",
+            self.mode,
+            "--seconds",
+            "45",
+            "--yes",
+            "--text",
+            text,
+        ]
+        if fake:
+            client_cmd.append("--fake")
+        if self.target_app:
+            client_cmd.extend(["--private", self.target_app])
+
+        brain_proc = None
+        try:
+            brain_proc = await asyncio.create_subprocess_exec(
+                *brain_cmd,
+                env=brain_env,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            # Wait up to 8s for loopback brain port to accept connections.
+            for _ in range(40):
+                if brain_proc.returncode is not None:
+                    raise RuntimeError("ephemeral Freefall brain exited before listening")
+                try:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                    writer.close()
+                    await writer.wait_closed()
+                    break
+                except OSError:
+                    await asyncio.sleep(0.2)
+            else:
+                raise RuntimeError("ephemeral Freefall brain timed out waiting to listen")
+
+            client_proc = await asyncio.create_subprocess_exec(
+                *client_cmd,
+                env=client_env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(client_proc.communicate(), timeout=60.0)
+            stdout = stdout_b.decode("utf-8", errors="replace")
+            stderr = stderr_b.decode("utf-8", errors="replace")
+            ok, summary = summarize_native_output(stdout, stderr, client_proc.returncode or 0, mode=self.mode)
+            if not ok:
+                task.mark_failed("native_win_run", summary)
+                task.fail(summary)
+                return f"Native client failed: {summary}"
+            task.transition(TaskState.VERIFYING, "verifying native client result")
+            task.mark_completed("native_win_run")
+            task.complete(summary)
+            return summary
+        except asyncio.CancelledError:
+            task.mark_failed("native_win_run", "cancelled")
+            task.cancel("Cancelled by user")
+            raise
+        except Exception as exc:
+            err = redact(str(exc))
+            task.mark_failed("native_win_run", err)
+            task.fail(err)
+            return f"Error running native Windows client: {err}"
+        finally:
+            if brain_proc is not None and brain_proc.returncode is None:
+                brain_proc.terminate()
+                try:
+                    await asyncio.wait_for(brain_proc.wait(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    brain_proc.kill()
+
+    def close(self) -> None:
+        self.stop_handsfree()
+        self._recorder.cancel()
+        if isinstance(self._tts, WindowsSystemSpeechTTS):
+            self._tts.close()
+        self.pairing.close()
+        self.memory.close()

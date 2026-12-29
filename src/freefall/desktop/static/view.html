@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ATLAS — Full View</title>
+  <link rel="stylesheet" href="/static/view.css">
+  <script>window.__ATLAS_TOKEN__ = "__ATLAS_TOKEN__";</script>
+</head>
+<body>
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot"></span>
+        <strong>ATLAS</strong>
+        <span class="pill" id="metaBadge">Full View</span>
+        <span class="time" id="metaTime"></span>
+      </div>
+      <div class="actions">
+        <button class="btn ghost" id="refreshBtn" type="button">Refresh</button>
+        <button class="btn ghost" id="copyBtn" type="button">Copy</button>
+        <a class="btn ghost link-btn" href="/">Dashboard</a>
+        <button class="btn ghost" id="themeBtn" type="button">Light</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <section class="prompt-card" id="promptCard" hidden>
+        <span class="eyebrow">You asked</span>
+        <h1 class="prompt-title" id="promptText"></h1>
+      </section>
+
+      <article class="content-card">
+        <figure class="hero" id="heroBox" hidden>
+          <img id="heroImg" alt="Topic preview" referrerpolicy="no-referrer">
+        </figure>
+        <div class="prose" id="replyBody">
+          <p class="muted">Loading latest reply…</p>
+        </div>
+      </article>
+
+      <section class="sources-section" id="sourcesSection" hidden>
+        <div class="section-head">
+          <h2>Sources &amp; Headlines</h2>
+          <span class="pill" id="sourceKind"></span>
+        </div>
+        <div class="sources-grid" id="sourcesGrid"></div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/view.js"></script>
+</body>
+</html>

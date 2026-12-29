@@ -1,0 +1,373 @@
+# Project Progress
+
+## Completed
+
+### Phase 0 — Repository Audit (2026-12-24)
+- Completed read-only technical audit of `walidboulanouar/freefall` (`v0.3.1`, commit `cc6e56b`, 808 files).
+- Audited local Windows 11 environment, Python/Node/Java/FFmpeg/Rust/MSVC/Android SDK availability.
+- Verified architecture, voice pipeline, Windows/Linux Rust clients, protocol contract, safety guarantees, and committed benchmarks.
+
+### Phase 1 — Windows Foundation & Baseline (2026-12-24)
+- Cloned `walidboulanouar/freefall` (`cc6e56b`, `v0.3.1`) into `c:\Users\LENOVO\OneDrive\Desktop\ATLAS`.
+- Created Python `3.12.10` `.venv` via `uv 0.11.25` and installed all 43 pinned packages (`-e ".[dev]"`).
+- Verified `freefall 0.3.1 doctor` on Windows 11 (`1920x1080 @ 1x`, `GEMINI_API_KEY` detected, value never logged).
+- Verified offline dry-run demo (`freefall run --provider fake:demo --decider local --text "show me a dry run"`): `WH_KEYBOARD_LL` + `WH_MOUSE_LL` hooks active, local safety gate 1–2 ms, typed-text scrubbing active, finished 1 turn / 5 commands in `0.906 s`.
+- Measured isolated Windows 11 capture/encode breakdown (`mss` + Pillow `1920x1080 → 1280x720`, q70): cold `342.1 ms`, steady-state `71.4–97.8 ms` (`mss_init` 0.5–0.9 ms warm, `jpeg` 2.5–7.1 ms warm).
+- Ran Windows 11 offline simulator benchmark (`scripts/bench_speed.py --runs 10`): **50/50 passed** (note: overlapped with background `pytest`).
+- Ran targeted Windows, protocol, and voice pytest suites (**16 files, 320 tests**): **320 passed, 0 failed in 78.03 s**.
+- Added engineering docs without duplicating upstream `SECURITY.md` / `README.md`:
+  - `AGENTS.md`
+  - `docs/ARCHITECTURE.md`
+  - `docs/WINDOWS.md`
+  - `docs/ANDROID.md`
+  - `docs/VOICE.md`
+  - `docs/COMMUNICATION.md`
+  - `docs/SECURITY.md`
+  - `docs/PERFORMANCE.md`
+  - `docs/ROADMAP.md`
+  - `docs/PROGRESS.md`
+
+### Phase 2 — Voice & Performance Optimization (Core Completed 2026-12-24)
+- Installed pinned `freefall[voice]` extra (`sounddevice==0.5.6`); detected real mic (`Headset (OnePlus Nord Buds 3r)`).
+- Benchmarked Windows TTS init: `System.Speech` (`216.9 ms` in-process) vs `win32com` SAPI (`1,484.8 ms`).
+- Implemented `src/freefall/audio/tts.py` + `tests/test_tts.py`: zero-extra-dep pluggable TTS (`off`, persistent `windows` `System.Speech` worker with `warmup()`, configurable voice/speed, instant `16.0 ms` `stop()`, streaming `openai:<model>` over pooled `httpx`, `fake`). Measured cold `5,237.6 ms` → warm **`8.5 ms`**.
+- Implemented `src/freefall/tasks/state.py` + `tests/test_task_state.py`: explicit 8-state task lifecycle (`IDLE`, `PLANNING`, `WAITING_FOR_APPROVAL`, `EXECUTING`, `VERIFYING`, `COMPLETED`, `FAILED`, `CANCELLED`) with validated transitions, bounded retries (refuses duplicate execution of completed steps), timeout checks, cancellation, and typed-text scrubbing.
+- Ran real **Gemini API** dry-run (`gemini:gemini-3.1-flash-lite`, single turn, read-only): succeeded in `7,406 ms` (`obs=812 ms`, `net=6,422 ms`, `line=156 ms`, `disp=16 ms`, `encode=15.0 ms`, `91 KB` frame).
+- Ran isolated `bench_speed.py --runs 5` (`win11-isolated`, no concurrent load): **25/25 passed**.
+- Tests verified: `tests/test_tts.py` + `tests/test_task_state.py` (**12/12 passed**).
+
+### Phase 3a — Pure-Python Foundation for Windows App (Completed 2026-12-24)
+- Implemented `src/freefall/memory/` (`MemoryStore`, `MemoryEntry`, `MemoryError`, `format_memory_block`) + `tests/test_memory_store.py`:
+  - Separates in-memory `short_term` context from SQLite-persisted `preference` and `approved_note` entries.
+  - Full CRUD (upsert, get, list, search, update, delete, clear), secret refusal via `redact.redact`, typed-value scrubbing via `typed_text.scrub`, and untrusted-data fencing (`MEMORY_START`/`MEMORY_END`).
+- Implemented `src/freefall/credentials_win.py` + `tests/test_credentials_win.py`:
+  - Zero-extra-dependency Windows Credential Manager vault (`advapi32.dll` `CredWriteW`/`CredReadW`/`CredDeleteW`, namespaced `Freefall/<name>`). Verified live round-trip and cleanup on Windows 11.
+- Implemented `src/freefall/tools/` (`windows_ops.py`) + `tests/test_windows_ops.py`:
+  - Deterministic, zero-shell-execution Windows helpers with explicit `RiskLevel` (`LOW`: `list_windows`, `switch_window`, `list_directory`, `read_text_file` tagged `untrusted_data=True`; `MEDIUM`: `create_directory`; `HIGH`: not exposed without `SafetyGate` approval).
+- Tests verified: `test_memory_store.py`, `test_credentials_win.py`, `test_windows_ops.py`, `test_tts.py`, `test_task_state.py`, and `test_protocol_spec.py`: **31 passed, 0 failed in 15.52 s**.
+
+### Phase 3b — Secure Loopback Windows Desktop UI Prototype (Completed 2026-12-24)
+- Built `src/freefall/desktop/` (zero new dependencies; reuses pinned `starlette==1.10.0` + `uvicorn==0.57.0`):
+  - `service.py`: wires real `MemoryStore`, 8-state `TaskExecution`, `WindowsSystemSpeechTTS`, `credentials_win` (never exposes key values), `windows_ops`, deterministic local commands (`remember`, `list windows`, `switch to`, `list files in`), and safe `freefall` dry-run brain fallback.
+  - `app.py` + `__main__.py`: strictly loopback-only (`127.0.0.1`), ephemeral per-launch `X-Atlas-Token` auth, Host-header DNS rebinding protection, `nosniff`/`no-referrer`/`no-store` headers.
+  - `static/index.html`, `styles.css`, `app.js`: dark-first (light toggle) offline UI using safe DOM `textContent` rendering (no `innerHTML` on dynamic data), Assistant chat + click-to-talk mic indicator (opt-in, no continuous recording), 8-state Tasks panel with Cancel, Memory CRUD, live Windows switcher, Settings (provider, TTS voice/speed/test/stop, Credential Manager vault, privacy controls). Ready to reuse as a **Tauri v2** frontend once Rust + MSVC Build Tools are installed.
+- Real bugs caught and fixed during verification:
+  1. `MemoryStore` SQLite thread-affinity error under Starlette `TestClient` → fixed with `check_same_thread=False` + `threading.RLock()` in `src/freefall/memory/store.py`.
+  2. Token template replacement bug (`replace("__ATLAS_TOKEN__", token)` overwrote the JS property name `window.__ATLAS_TOKEN__`) → fixed to replace the exact assignment statement and asserted in `tests/test_desktop_app.py`.
+- Verified:
+  - `pytest -v tests/test_desktop_app.py tests/test_memory_store.py`: **5 passed, 0 failed in 3.23 s**.
+  - Live loopback smoke test (`python -m freefall.desktop --port 8791 --no-open`): **`401` without token, `200` with token** → `LIVE SMOKE OK: IDLE dry-run gemini:gemini-3.1-flash-lite windows 5`.
+- Launch command: `.venv\Scripts\python.exe -m freefall.desktop`
+
+### Phase 5a — Device Pairing Registry (Completed 2026-12-24)
+- Implemented `src/freefall/server/pairing.py` (`PairingRegistry`, `PairedDevice`, `PairingRequest`, `PairingError`) + `tests/test_pairing.py`:
+  - Single-use 6-digit code with expiry (300 s) and brute-force lockout (5 attempts).
+  - Explicit Windows host approval required before issuing a device token.
+  - Stores only SHA-256 token hashes in SQLite; constant-time verification via `hmac.compare_digest`; instant revocation.
+  - Server remains strictly loopback-only until opt-in LAN `wss://` listener and Android client are wired.
+- Regression check across all new Phase 2/3/5 modules + protocol schema parity: **36 passed, 0 failed in 5.83 s**.
+
+### Toolchain Setup on `D:` Drive (2026-12-24)
+- Checked disk space: `C:` had `9.2 GB` free; `D:` had `75.4 GB` free — configured all Rust installs and caches on `D:\dev\`.
+- Installed **Rust `1.98.1`** (`rustc` + `cargo` + `clippy` + `rustfmt`, matching CI pin) to `D:\dev\rustup` and `D:\dev\cargo`, with `CARGO_TARGET_DIR=D:\dev\ft` persisted to User env vars and `D:\dev\cargo\bin` added to User `PATH`.
+- Ran `cargo check --locked --manifest-path clients/Cargo.toml -p freefall-windows --all-targets`: downloaded all locked crates cleanly to `D:\dev\cargo` (`D:` free `74.6 GB`, `C:` free `9.0 GB`). Stopped at `error: linker 'link.exe' not found` because MSVC Build Tools requires admin UAC elevation (current shell is non-admin).
+
+### Groq STT Defaults & Android Scaffold (2026-12-24/25)
+- Added `"groq": ["GROQ_API_KEY"]` and `"groq": "https://api.groq.com/openai/v1"` to `src/freefall/config.py` and `"GROQ_API_KEY"` (name only) to `MANAGED_KEYS` in `src/freefall/desktop/service.py`.
+- Stored user's Groq API key in Windows Credential Manager (`Freefall/GROQ_API_KEY`), never in files/git/logs (recommended rotating key since pasted in chat).
+- Verified `tests/test_key_vendor_aliases.py`: **39 passed, 0 failed in 1.07 s**.
+- Created `clients/android/` Kotlin + Jetpack Compose **source scaffold** (explicitly uncompiled/untested pending Android SDK on `D:\dev\android`).
+- MSVC Build Tools update: `D:\dev\vsbuildtools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\link.exe` is now installed; `WinSdkInstaller` / `winsdksetup` is still finishing the Windows SDK step.
+
+### Devices & Pairing UI Integration (2026-12-25)
+- Wired `PairingRegistry` into `src/freefall/desktop/service.py`, `src/freefall/desktop/app.py`, and the offline frontend (`static/index.html`, `static/app.js`) as a new **Devices** tab:
+  - Generate one-time 6-digit pairing code with expiry display.
+  - View pending approvals with explicit **Approve** / **Reject** (never echoes tokens or token hashes over HTTP).
+  - List paired devices and one-click **Revoke**.
+  - Protected by existing `X-Atlas-Token` header auth and loopback `Host` guard.
+- Verified `tests/test_desktop_app.py`, `tests/test_pairing.py`, `tests/test_protocol_spec.py`, `tests/test_key_vendor_aliases.py`: **55 passed, 0 failed in 17.71 s**.
+- Installer update: `WinSdkInstaller` / `winsdksetup` exited cleanly (`00:06:08`); final VS Build Tools setup cleanup is wrapping up (`C:` `4.28 GB` free, `D:` `71.76 GB` free).
+
+### Native Windows Rust Toolchain Verified (2026-12-25)
+- Although the VS installer exited with `2148734267` (no non-empty `dd_setup_*_errors.log`), both `D:\dev\vsbuildtools\VC\Tools\MSVC\14.44.35207\bin\Hostx64\x64\link.exe` and Windows 11 SDK (`10.0.26100`) are installed and working!
+- Compiled, linked, and passed **101/101 Rust tests** on Windows 11 using `RUSTUP_HOME=D:\dev\rustup`, `CARGO_HOME=D:\dev\cargo`, `CARGO_TARGET_DIR=D:\dev\ft`:
+  - `freefall-windows --lib`: **89 passed, 0 failed** (`3.99 s`)
+  - `freefall-protocol --test spec`: **5 passed, 0 failed** (`0.00 s`)
+  - `freefall-client-core --test spec`: **4 passed, 0 failed** (`0.03 s`)
+  - `freefall-windows --test brain_connection_hint --test brain_platform`: **3 passed, 0 failed** (`3.42 s`, real Python brain ↔ Rust Windows client `ctrl` shortcut verification!)
+
+### Real Windows Desktop E2E & Release Binary (2026-12-25)
+- Ran real Windows 11 desktop E2E tests (`clients/windows/tests/e2e_windows.rs`):
+  - `full_screen_capture_sends_the_primary_display`: **PASSED (`0.52 s`)** — real `Windows.Graphics.Capture` `1920x1080`.
+  - `private_background_session_types_and_presses_through_ui_automation`: **PASSED (`2.62 s`)** — real Private mode capture, UIA typing/press, password field hidden, real Python brain.
+  - *Not run from agent shell*: `the_hooks_see_the_users_escape_twice_and_ignore_the_agents` (harness canceled it) and `drive_holds_are_tracked_released_and_kept_on_the_target` (real `SendInput`).
+- Built release binary: `D:\dev\ft\release\freefall-windows.exe` (**1,378 KB**, LTO + stripped, `50.15 s`).
+- Verified release binary against live Python brain (`fake:demo`, `local` decider): **5/5 commands `ok=true`, exit code `0`**.
+
+### Native `freefall-windows.exe` Integrated into ATLAS Desktop UI (2026-12-25)
+- Updated `src/freefall/desktop/service.py` with `find_windows_client()`, `summarize_native_output()`, and `_run_native_windows_client()`:
+  - Automatically prefers native Rust `freefall-windows.exe` (WGC capture, UI Automation, password-manager blackout, OS yellow border) over Python `mss` fallback.
+  - Spawns an ephemeral loopback brain per run authenticated with both `FREEFALL_OWNER_TOKEN` and `FREEFALL_OWNER_BRAIN` (full HMAC-SHA256 owner handshake).
+  - Supports `dry-run` (default) and `background` (requires `--private <target_app>`); **strictly refuses `drive`** until a dedicated consent modal is built.
+- Updated `src/freefall/desktop/static/index.html` and `app.js`: shows live backend badge (`WGC+UIA` vs `MSS`), mode selector, and Private target app field.
+- Added tests in `tests/test_desktop_app.py`: output parser, mode safety guards, and **live owner-HMAC `freefall-windows.exe` ↔ ephemeral Python brain round-trip**.
+- Verified: `pytest -v tests/test_desktop_app.py tests/test_protocol_spec.py`: **15 passed, 0 failed in 10.37 s**.
+
+### Screenshot-Driven Fixes: Real App Launch, Honest Dry-Run, Listening Bar (2026-12-25)
+- Diagnosed user screenshot of `http://127.0.0.1:8788/`:
+  1. `open whatsapp` ran in `DRY-RUN` mode (and Rust `clients/windows` does not implement `open` yet), yet the message read `"Executed 1 command(s) via native Windows client."` — misleading!
+  2. `.voice-bar { display: flex; }` overrode HTML `[hidden]` attribute, keeping `"Listening…"` visible while `Mic: Off`.
+- Fixes applied:
+  - Added `[hidden] { display: none !important; }` in `src/freefall/desktop/static/styles.css`.
+  - Updated `summarize_native_output()` in `src/freefall/desktop/service.py` to report `"[DRY-RUN — nothing was clicked, typed, or launched] Planned N command(s) via native Windows client."` in dry-run mode.
+  - Added deterministic `list_installed_apps()` + `open_app()` in `src/freefall/tools/windows_ops.py` (`RiskLevel.LOW`, validates `AppID` strictly from `Get-StartApps`, launches via `explorer.exe shell:AppsFolder\<AppID>`, refuses ambiguous/missing matches — no shell string execution) and wired `open`/`launch`/`start <app>` in `service.py`.
+- Verified `pytest -v tests/test_windows_ops.py tests/test_desktop_app.py`: **10 passed, 0 failed in 3.01 s**.
+
+### Browser-Agnostic Python Mic + Groq Whisper STT in ATLAS UI (2026-12-25)
+- Added `src/freefall/audio/recorder.py` (`SoundDeviceRecorder`, `FakeRecorder`) using already-pinned `sounddevice==0.5.6`: explicit opt-in click-to-talk (16 kHz mono PCM16, max 30 s cap, clean cancel without uploading).
+- Wired `/api/voice/start`, `/api/voice/stop`, and `/api/voice/cancel` into `src/freefall/desktop/service.py` and `app.py` with automatic barge-in (stops TTS) and auto-selected STT (`groq:whisper-large-v3-turbo` → `openai` → `gemini` based on Credential Manager / env keys).
+- Replaced Firefox-incompatible browser `SpeechRecognition` in `src/freefall/desktop/static/app.js` with the Python mic endpoints so voice works in **Firefox, Chrome, and Edge**; moved `#globalError` to a top banner visible on every tab.
+- Added `tests/test_desktop_voice.py` (auth, barge-in, transcribe+submit, cancel discard); verified **18/18 tests passed** across `test_desktop_voice`, `test_desktop_app`, `test_windows_ops`, and `test_tts`.
+- Restarted live ATLAS server on `http://127.0.0.1:8788/`.
+
+### Screenshot-Driven Fix: URLs, Web Search & Over-Eager `open` Routing (2026-12-25)
+- Diagnosed user screenshot:
+  1. `open youtube` / `open youtube on chrome` failed with `no installed app matches '...'` because YouTube is a website, not a Start Menu app.
+  2. Long conversational voice commands starting with `"open ..."` were trapped by `_OPEN_APP_RE` instead of falling through to the AI planner.
+  3. Noticeable STT mis-transcription (`"idol pandith..."`, `"one parliament"`) likely due to Bluetooth HFP headset mic compression or auto-language detection.
+- Fixes applied:
+  - Added `KNOWN_SITES`, `resolve_site_url()`, `open_url()` (strictly `http`/`https` only), and `search_web_browser()` in `src/freefall/tools/windows_ops.py`.
+  - Updated `src/freefall/desktop/service.py` to open websites/URLs (honoring `"on chrome"` / `"in edge"`), handle `"search for ..."`, restrict local `open_app()` to 1–4 word app-like phrases, and fall through cleanly to the AI planner when `open_app()` misses (fixing a `TaskState` self-transition before it could happen).
+- Verified `pytest -v tests/test_windows_ops.py tests/test_desktop_app.py tests/test_desktop_voice.py`: **13 passed, 0 failed in 4.97 s**.
+
+### Warm Multi-Step Tool-Calling `AgentCore` + Approval Flow + Mic Picker (2026-12-25)
+- Benchmarked real Groq & Gemini models on user's Windows Credential Manager keys:
+  - Groq `qwen/qwen3.8-27b`: **322 ms** tool call; Groq `openai/gpt-oss-120b`: **407 ms** tool call; Gemini `gemini-3.1-flash-lite`: **1,018 ms** text (`gemini-2.5-flash` returned `404`).
+- Implemented `src/freefall/desktop/agent.py` (`AgentCore`, pooled `httpx`, up to 6 verified steps):
+  - Default brain: `groq-agent:openai/gpt-oss-120b` (zero cold subprocess spawn per turn!).
+  - On-demand screen vision: `describe_screen` → Gemini `gemini-3.1-flash-lite` (`1024px` JPEG q65, `thinkingLevel: "minimal"`, `httpx.HTTPError` handled cleanly).
+  - Risk tiers: LOW executes directly; MEDIUM (`create_directory`) pauses in `TaskState.WAITING_FOR_APPROVAL` with real UI **Approve / Deny** card; HIGH (delete/send/pay/credentials/privileged shell) refused automatically.
+  - Untrusted-data fencing (`<<<UNTRUSTED DATA>>>`) on `read_text_file`, `recall_memory`, and `describe_screen`.
+- Upgraded `src/freefall/audio/recorder.py` with `list_input_devices()` (flags Bluetooth HFP earbuds) and `device` selection; wired Mic picker + `stt_language` (`en`/`hi`/`auto`) into `service.py`, `app.py`, and Settings UI.
+- Upgraded UI (`index.html`, `styles.css`, `app.js`): non-blocking async command submission (`async: true`), active-only 400 ms progress polling, inline **Approve / Deny** card, quick-action chips (`What's on my screen?`, `List windows`, `YouTube`, `WhatsApp`), and per-reply latency readout (`ms`).
+- Automated tests: `pytest` across 11 suites → **85 passed, 0 failed in 8.67 s**.
+- Real live E2E tests (Groq + Gemini Vision + safety refusal):
+  - Multi-step (`list_windows` + `remember_preference`): **COMPLETED in `1,804.7 ms`** (`5.6 ms` local tools!).
+  - Screen vision (`Groq` → `Gemini`): **COMPLETED in `6,174.8 ms`** (accurate desktop description).
+  - Safety refusal (`delete all files`): **0 tool calls**, refused safely in **`1,594.6 ms`**.
+
+### Global Hotkey (`Ctrl+Alt+Space`), Floating Skydive Pill, Instant App Cache & Silence Gate (2026-12-25)
+- Measured root cause of slow `open whatsapp`: uncached `Get-StartApps` took **`4,793.0 ms`** (`1,611.5 ms` subsequent cold) on every call!
+  - Added 10-min thread-safe cache + background pre-warm (`warm_app_catalog()`) in `src/freefall/tools/windows_ops.py` → warm lookup **`0.012 ms`** (fixed missing `global _app_cache` caught by test).
+- Added silence gate (`rms_dbfs(pcm) < -48.0`) in `src/freefall/desktop/service.py` to stop Groq Whisper hallucinating `"Thank you."` on quiet audio/silence.
+- Renamed active recording button from `"Send"` → `"Finish"` in `src/freefall/desktop/static/app.js` (removes duplicate `"Send"` buttons).
+- Added **`src/freefall/desktop/hotkey.py`** (`GlobalHotkey` via Win32 `RegisterHotKey` for **`Ctrl+Alt+Space`** — works from WhatsApp, Chrome, VS Code, or Desktop even when the browser is minimized/closed!).
+- Added **`src/freefall/desktop/overlay.py`** (`FloatingPill`, stdlib `tkinter`, always-on-top dark pill showing `Listening…`, `Transcribing…`, reply, or error — zero extra deps, never hidden automation!).
+- Wired both into `run_server()` in `src/freefall/desktop/app.py`.
+- Verified `pytest -v tests/test_desktop_voice.py tests/test_desktop_app.py tests/test_windows_ops.py tests/test_agent_core.py`: **17 passed, 0 failed in 2.52 s**.
+
+### Skydive-Style Hands-Free Voice Loop (`EnergyVAD` Auto-Endpoint + Multi-Turn) (2026-12-25)
+- Implemented `src/freefall/audio/handsfree.py` (`HandsFreeVoiceLoop`) reusing Freefall's own `EnergyVAD` (`hangover_ms=650`, `noise_escape_ms=750`, `-45 dBFS` speech floor, post-reply cooldown/echo guard).
+- Wired **`Ctrl+Alt+Space`** (`app.py`) and browser **Mic** button (`app.js`) to the SAME continuous hands-free loop:
+  - Press **ONCE** → stays live with visible floating pill (`Listening…` → `Hearing you…` → `Thinking…` → reply → **auto-resumes `Listening…`**!).
+  - NO second press to transcribe/send, NO restarting after every command!
+  - Press **`Ctrl+Alt+Space`** again (or **Stop**) → ends immediately and hides the pill.
+- Added `tests/test_handsfree.py` verifying **2 consecutive auto-endpointed turns with zero second `start()` call**.
+- Verified `pytest -v tests/test_handsfree.py tests/test_desktop_voice.py tests/test_desktop_app.py tests/test_windows_ops.py tests/test_agent_core.py`: **18 passed, 0 failed in 5.37 s**.
+
+### Skydive-Style Computer-Use Loop (`ground_target_gemini` + Safe Tagged `SendInput` + File Finder) (2026-12-25)
+- Built `src/freefall/desktop/computer_use.py` reusing Freefall's `WindowsBackend` (`OUR_TAG`, 15 ms/char pacing) and `typed_text.remember()`:
+  - `ground_target_gemini()`: captures primary display (`1280px` q70), grounds UI elements with Gemini `gemini-3.1-flash-lite` (`thinkingLevel: minimal`, `norm1000` JSON), maps cleanly to display pixels. Verified live on `1920x1080`: `(960.0, 27.0)` at `0.9` confidence (`capture_ms=655.4`, `vision_ms=3338.4`).
+  - `click_at()`, `type_text()`, `press_combo()`, `scroll_screen()`: gated by explicit opt-in **`Control: ON`** top-bar toggle (OFF by default).
+  - Safety rules intact: always pauses in `TaskState.WAITING_FOR_APPROVAL` for risky element labels (send/delete/pay/sign-in/Hinglish), risky shortcuts (`alt+f4`, `ctrl+w`, `ctrl+q`, `shift+delete`, `ctrl+enter`), `type_on_screen` with `press_enter=True`, and refuses executable scripts (`.exe`/`.bat`/`.cmd`/`.ps1`/`.vbs`/`.msi`).
+  - `find_local_files()` + `open_local_file()`: locates and opens files across `Desktop`, `Documents`, `Downloads`, and workspace.
+- Wired all 6 new tools into `src/freefall/desktop/agent.py` (up to `MAX_STEPS=10` multi-step turns).
+- Added **`Control: Off / ON`** confirmation toggle in the ATLAS top bar (`index.html`, `app.js`).
+- Hardened `warm_app_catalog()` against `TimeoutExpired` warnings.
+- Verified `pytest` across 7 suites (`test_computer_use`, `test_agent_core`, `test_handsfree`, `test_desktop_voice`, `test_desktop_app`, `test_windows_ops`, `test_protocol_spec`): **32 passed, 0 failed in 25.95 s**.
+
+### Recording-Driven UX Fixes: Interactive Floating Pill, Inline Approval & `close_app` (2026-12-25)
+- Diagnosed user screen recording (`Screen_Recording_2026-12-25_005233.mp4`): hands-free voice + Groq Whisper + `AgentCore` worked inside WhatsApp, but closing WhatsApp failed UX because `allow_desktop_control` defaulted to `False`, `FloatingPill` truncated replies at 120 chars with no buttons, `_wait_for_approval` never notified the pill, and a stale `8787` process competed for `Ctrl+Alt+Space`.
+- Fixes applied:
+  - `src/freefall/desktop/overlay.py`: raised `MAX_PILL_CHARS` (`120` → `320` with clean ellipsis), widened wraplength (`460` → `560 px`), added pinned inline **`Approve` / `Deny`** (`approval`) and **`Enable Control` / `Dismiss`** (`control_off`) buttons, prevented transient `listening`/`speech`/`ok` ticks from wiping pinned prompts, and added `DEFAULT_REPLY_HOLD_S = 4.5` so replies stay readable before reverting to `Listening…`.
+  - `src/freefall/tools/windows_ops.py`: added graceful `close_window()` (`WM_CLOSE`, refuses empty/missing/ambiguous matches, never force-kills).
+  - `src/freefall/desktop/agent.py`: exposed `close_app` in `MEDIUM_RISK_TOOLS` (always asks explicit Approve/Deny — does NOT require Desktop Control ON) and added `on_control_required` callback when a desktop-control tool is blocked.
+  - `src/freefall/desktop/service.py` + `src/freefall/desktop/app.py`: wired `_overlay_listener`, approval prompts, `control_off` prompts, and thread-safe `call_soon_threadsafe` pill button handlers directly to `FloatingPill`.
+  - Stopped stale `8787` Python processes (PIDs `31084`/`35716`) and restarted a single clean ATLAS server on port `8788`.
+- Added 3 unit tests in `tests/test_computer_use.py`; verified `pytest` across 7 suites: **35 passed, 0 failed in 7.56 s**.
+- Follow-up bug caught from live screenshot (`control_off` pill stayed visible after clicking `Enable Control` because `PINNED_STATES` ignored the button's own `"ok"` confirmation): added `force=True` on `FloatingPill.show()` and immediate visual transition on `Approve`/`Deny`/`Enable Control`/`Dismiss` clicks in `overlay.py` + `app.py` (`13/13` tests passed).
+- Live Groq HTTP `429` rate-limit + game-launch fix (2026-12-25):
+  - `src/freefall/desktop/agent.py`: added automatic cooldown + fallback chain on HTTP `429`/`503` (`openai/gpt-oss-120b` → `qwen/qwen3.8-27b` → `openai/gpt-oss-20b` → Gemini `gemini-3.1-flash-lite` OpenAI-compat endpoint, verified `HTTP 200` with tool calls).
+  - `src/freefall/desktop/agent.py` + `computer_use.py`: `open_file` on executables now pops up the inline **`Approve` / `Deny`** prompt on the floating pill (launches only when explicitly approved via `allow_executable=True`), and `find_local_files` now includes `C:\Games` and `D:\games` when present.
+  - `src/freefall/desktop/service.py`: wrapped `agent.run()` in `try/except Exception` so rate-limit/network errors call `task.fail()` cleanly instead of leaving a task stuck in `PLANNING`.
+  - `src/freefall/audio/handsfree.py`: raised error pill clip from `100` → `280` chars.
+- Chrome default browser & direct YouTube search fix (2026-12-25):
+  - `src/freefall/tools/windows_ops.py`: added `_find_chrome_exe()` (detected `C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`), defaulted `open_url()` and `search_web_browser()` to Google Chrome (explicit `edge`/`firefox` still supported), and added `search_youtube()`.
+  - `src/freefall/desktop/agent.py`: exposed `search_youtube` tool, removed misleading prompt wording that caused the LLM to parrot `"Enable Control"` without calling a tool, and requested plain-text replies (no markdown `**bold**`).
+  - `src/freefall/desktop/service.py`: added fast local `_YOUTUBE_SEARCH_RE` routing straight to Chrome.
+  - `src/freefall/desktop/static/app.js`: clear `401` message prompting `Ctrl+R` when a stale browser tab hits a restarted server.
+- Window Switch, inline Control toggle & Chrome UI launch fix (2026-12-25):
+  - `src/freefall/tools/windows_ops.py`: added Win32 `AttachThreadInput` + `BringWindowToTop` + `SetForegroundWindow` in `_focus_hwnd()` (bypasses Windows 11 Focus Stealing Prevention) and exact `hwnd` lookup in `switch_window()`.
+  - `src/freefall/desktop/app.py`: `/api/windows/switch` now accepts `hwnd`; `run_server(open_browser=True)` launches **Google Chrome** directly instead of Firefox.
+  - `src/freefall/desktop/static/app.js` + `styles.css`: replaced browser `window.confirm()` on `Control: Off` with a reliable two-click inline confirmation (`Click again: Enable Control`), added `try/catch` + `Switched` feedback to `Switch` buttons, and added `.card.card-row { flex-direction: row; }` for proper row alignment.
+  - `src/freefall/desktop/overlay.py`: set `root.title("ATLAS Pill")` instead of `"tk"`.
+- Smart YouTube playback, single-tab rule, sharper STT & faster voice latency (2026-12-25):
+  - `src/freefall/tools/windows_ops.py`: added `clean_youtube_query()` (strips filler like `"youtube.com in and play"` → `"Star Wars song"`) and `play_youtube()` (fetches top `videoId` directly to open `watch?v=...` in Chrome with zero extra clicks/tabs).
+  - `src/freefall/desktop/agent.py`: switched default planner from `openai/gpt-oss-120b` (`407 ms`, frequent `429`) → **`qwen/qwen3.8-27b`** (`322 ms` measured, higher headroom), added `play_youtube` tool, and forbade calling multiple browser tools per request.
+  - `src/freefall/desktop/service.py`: added `_PLAY_YOUTUBE_RE` local fast path (**zero LLM call**) and `STT_VOCAB_PROMPT` passed to Groq/OpenAI Whisper (`temperature="0"` in `src/freefall/audio/stt.py`) for clearer recognition of app/command names.
+  - `src/freefall/audio/handsfree.py`: tightened `hangover_ms` (`650` → `450 ms`) and `POST_REPLY_COOLDOWN_S` (`0.6` → `0.35 s`) for faster response turnaround.
+- STT HTTP `429` RPD fallback & tighter noise gate (2026-12-25):
+  - `src/freefall/desktop/service.py`: hit Groq `whisper-large-v3-turbo` 100/day free RPD limit; added automatic 300 s cooldown + fallback chain (`groq:whisper-large-v3-turbo` → `groq:whisper-large-v3` → `gemini:gemini-3.1-flash-lite`) via `_transcribe_with_fallback()`, and raised silence gate (`-48` → `-42 dBFS`).
+  - `src/freefall/audio/handsfree.py`: raised `MIN_SPEECH_DB` (`-45` → `-38 dBFS`), `MIN_UTTERANCE_BYTES` (`0.25 s` → `0.45 s`), and `start_ms` (`90` → `150 ms`) so background music/clicks stop wasting daily STT quota.
+- Safe LOW-risk Windows media & volume controls (2026-12-25):
+  - Added `media_control()` in `src/freefall/tools/windows_ops.py` (`VK_MEDIA_PLAY_PAUSE`, `STOP`, `NEXT`, `PREV`, `MUTE`, `VOLUME_UP`, `VOLUME_DOWN`), exposed as `media_control` tool in `agent.py`, and wired zero-LLM fast paths (`_MEDIA_PAUSE_RE`, `_MEDIA_NAV_RE`) in `service.py`.
+  - Stopping/pausing music now executes instantly with zero approval popup and without closing tabs/apps, while keeping all upstream safety confirmations intact (`send`, `delete`, `pay`, `credentials`, `ctrl+w`/`alt+f4`, `close_app`, `.exe` launches).
+- Normalized app matching, WhatsApp fast chat, one-step `type_into_field` & persisted `Control` toggle (2026-12-25):
+  - `src/freefall/tools/windows_ops.py`: normalized app matching + aliases in `open_app()` so speech transcriptions like `"anti-gravity"` → `Antigravity` and `"vs code"` → `Visual Studio Code` resolve cleanly.
+  - `src/freefall/desktop/computer_use.py`: added `open_chat_in_whatsapp()` (focuses WhatsApp Desktop or Chrome tab → `Ctrl+F` → clears → types contact → `ArrowDown` + `Enter`, never sends messages).
+  - `src/freefall/desktop/agent.py`: added `open_whatsapp_chat` and one-step `type_into_field` (Vision ground + click + type; drafts with `press_enter=False` run smoothly once `Control: ON`, while `press_enter=True` / risky text always asks `Approve` / `Deny`).
+  - `src/freefall/desktop/service.py`: persists explicit user `allow_desktop_control` toggle in `data_dir/desktop_prefs.json` (fresh install still defaults `False`) and added `Antigravity, Antigravity IDE` to `STT_VOCAB_PROMPT`.
+- Cross-provider Groq → Gemini `thought_signature` HTTP 400 fix (2026-12-25):
+  - `src/freefall/desktop/agent.py`: added `_sanitize_messages_for_gemini()` to flatten unsigned Groq/OpenAI `assistant.tool_calls` + `tool` messages into plain-text summary turns before falling back to Gemini `gemini-3.1-flash-lite` (preserving all real tool results without triggering `HTTP 400 missing thought_signature`), plus `"reasoning_effort": "minimal"` (`2,580 ms` live vs timeout).
+  - `src/freefall/audio/handsfree.py`: replies starting with `"Error:"` now emit pill state `"error"` (red dot) instead of `"ok"` (green dot).
+- Hands-free voice Approve / Deny during pending approvals (2026-12-25):
+  - `src/freefall/audio/handsfree.py`: refactored `_run()` so turns execute in a concurrent `asyncio.Task` while a dedicated approval VAD listens for short replies (`MIN_APPROVAL_BYTES = 0.25 s`) whenever `is_waiting_approval()` is `True`.
+  - `src/freefall/desktop/service.py`: added strict `parse_voice_approval()` (exact normalized phrases in English/Hinglish; ambiguous text returns `None`), `_handle_voice_approval()`, click-to-talk approval check in `transcribe_pcm()`, and pill prompt hint `(say 'Approve' or 'Deny')`.
+  - Added tests in `tests/test_handsfree.py` and `tests/test_computer_use.py` (**33 passed, 0 failed in 7.07 s**).
+- Standalone detached background launch outside Antigravity IDE (2026-12-25):
+  - `src/freefall/desktop/__main__.py`: redirected `sys.stdout`/`sys.stderr` to `os.devnull` when `None` so `pythonw.exe` (windowless mode) runs `uvicorn` cleanly without crashing.
+  - Updated `Start-ATLAS.cmd` (port `8788`, stops stale instances, launches windowless `pythonw.exe`) and added `Stop-ATLAS.cmd` for explicit 1-click exit.
+  - Verified both keys persist outside Antigravity (`GEMINI_API_KEY` in Windows User Env, `GROQ_API_KEY` in Windows Credential Manager).
+  - Launched detached via `Win32_Process.Create` (`PID 15376`/`21716`, parented outside Antigravity IDE): verified live `provider=groq-agent:qwen/qwen3.8-27b stt=groq:whisper-large-v3-turbo backend=native-rust hotkey=Ctrl+Alt+Space control=True`.
+  - Added `Start-ATLAS-Background.cmd` (`--no-open`) and created user Startup shortcut `ATLAS.lnk` in `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\` (`WindowStyle=7`) so `Ctrl+Alt+Space` is ready automatically on Windows sign-in.
+- Voice approval reliability polish (2026-12-25):
+  - `src/freefall/audio/handsfree.py`: gave approval listening a dedicated snappy VAD (`hangover_ms=300`, `max_utterance_s=3.5`, `start_ms=100`, `min_db=-40.0`) so background music can no longer stall `"Approve"`/`"Deny"`, and surfaced errors onto the pill instead of swallowing them silently.
+  - `src/freefall/desktop/service.py`: added dedicated `_APPROVAL_STT_PROMPT` (`"Approve, Deny, Yes, No, Cancel, Go ahead, Stop."`), expanded safe natural phrasing (`"approve it"`, `"yes approve"`, `"deny it"`, `"no cancel"`, etc. — still rejects unrelated/ambiguous sentences), and echoed `Heard '...' — say 'Approve' or 'Deny'` on the pill when unrecognized words arrive.
+- Voice sleep / wake / close ATLAS lifecycle (2026-12-25):
+  - `src/freefall/desktop/service.py`, `overlay.py`, `app.py`: added visible amber **`paused`** state (`"stop"` / `"stop listening"` / `"sleep"` ignores non-wake speech with zero LLM calls and `-35 dBFS` floor), wake phrases (`"atlas"` / `"hey atlas"` / `"start"` / `"start listening"` / `"wake up"`), and approval-gated exit phrases (`"close atlas"` / `"exit atlas"` / `"quit atlas"` / `"shut down atlas"` → `Approve` / `Deny` → clean exit).
+  - Added `test_voice_sleep_wake_and_close_atlas_approval` in `tests/test_desktop_voice.py`.
+- Measured latency diagnosis & 55% prompt-token compaction (2026-12-25):
+  - Real live measurements showed Groq daily limits hit on `whisper-large-v3-turbo` (`802 ms` `429`), `whisper-large-v3` (`757 ms` `429`), `gpt-oss-120b` (`578 ms` `429`), `gpt-oss-20b` (`1,787 ms` `429`), and `qwen/qwen3.8-27b` (`TPD 197,988/200,000`, `904 ms` `429` at `3,065` tokens/call).
+  - Compacted `SYSTEM_PROMPT` (`2,602` → `800` chars) and `TOOL_SCHEMAS` (`8,790` → `5,368` chars, **all 23 tools & safety gates intact**, `-291` lines) → **`3,065` → `1,386` prompt tokens/call (`-55%`)**; real Gemini `gemini-3.1-flash-lite` compact tool call measured **`2,057 ms`**.
+  - `agent.py` and `service.py` now parse Groq's exact `try again in XmYs` / `RPD` wait times (up to `3,600 s`) so rate-limited models are skipped in `0 ms` instead of wasting `~4.8 s` per command.
+  - `windows_ops.py`: `switch_window()` and `close_window()` now prefer the active foreground window when multiple windows share a title (avoids wasted retry + double approval).
+  - Verified `pytest` across 6 suites: **34 passed, 0 failed in 6.93 s**.
+- Wake-from-pause fix (2026-12-25):
+  - Caught live bug where `last_overlay_state` became `"speech"` before `_VOICE_WAKE_RE` fired, causing `app.py` to pass `force=False` so `overlay.py` stayed permanently stuck on `"Paused"`.
+  - Fixed by passing explicit `force=True` from `service._emit_overlay()` on wake (simplified `app.py` handler to 7 lines), adding `is_paused` + `MIN_WAKE_BYTES = 0.22 s` in `handsfree.py` (suppresses `"speech"`/`"thinking"` flicker while paused and catches short `"Start"`/`"ATLAS"`), and handling phonetic near-misses (`"at last"`, `"atlast"`).
+- Second latency pass: inline open-windows context & zero-LLM focus/close paths (2026-12-25):
+  - Real live benchmark showed all 3 Groq chat models exhausted (`qwen/qwen3.8-27b` `1,227 ms` `429`, `gpt-oss-120b` `2,562 ms` `429`, `gpt-oss-20b` `1,320 ms` `429`) while compact Gemini `gemini-3.1-flash-lite` responded in **`1,894–1,919 ms`**.
+  - `src/freefall/desktop/agent.py`: injected compact untrusted-fenced open-window titles into `run()` context (eliminates extra `list_windows` round-trip!) and tightened Gemini fallback timeout (`30 s` → `12 s`).
+  - `src/freefall/desktop/service.py` + `windows_ops.py`: added zero-LLM `_EXISTING_OPEN_RE` and approval-gated `_CLOSE_WIN_RE` fast paths (`~2 ms`) plus `hwnd` support in `close_window()`.
+- Multi-model Gemini fallback chain (2026-12-25):
+  - Live quota check showed `Groq qwen/qwen3.8-27b` (`rem_req=26`, `rem_tok=7,983`), `Gemini gemini-3.1-flash-lite`, `gemini-flash-lite-latest`, and `gemini-3-flash-preview` all `HTTP 200` (`gemini-2.5-*` returned `404`).
+  - `src/freefall/desktop/agent.py`: added fallback across `gemini-3.1-flash-lite` → `gemini-flash-lite-latest` → `gemini-3-flash-preview` on `429`/`503` (90 s cap cooldown) and restarted detached `8788` so `qwen/qwen3.8-27b` is immediately active again (`14/14` tests passed).
+- Offline zero-quota local STT installed on `D:` drive (2026-12-25):
+  - Installed pinned `freefall[local-stt]` extra (`onnx-asr==0.13.0`, `onnxruntime==1.23.2`, `numpy==2.5.5`, etc.) into `.venv` via `uv` (`UV_CACHE_DIR=D:\dev\uv-cache`).
+  - Downloaded and SHA-256 verified **`whisper:small`** to `D:\dev\freefall-models`.
+  - Updated `src/freefall/desktop/service.py` (`_stt_candidates()`) to append `local_speech.downloaded()` automatically as a zero-quota fallback after cloud STT providers, and added `FREEFALL_MODELS_DIR=D:\dev\freefall-models` to `Start-ATLAS.cmd` and `Start-ATLAS-Background.cmd`.
+- Mid-task voice cancel & faster in-app section navigation (2026-12-28):
+  - Diagnosed stuck task `#20 [PLANNING] 'In Kuro go to payout option.'` which blocked new voice commands with `task #20 is still running; cancel it first`.
+  - `src/freefall/desktop/service.py`: added `_CANCEL_TASK_RE` and `cancel_active_task_only()` so saying `"cancel"` / `"cancel task"` / `"stop task"` / `"abort"` while a task is running cancels it immediately **without** turning off hands-free listening (reused `HandsFreeVoiceLoop`'s mid-turn VAD via `is_waiting_approval=lambda: self._pending_approval is not None or self._has_active_task()`).
+  - `src/freefall/desktop/agent.py`: clarified rule 4 in `SYSTEM_PROMPT` so in-app section/tab/button requests call `switch_window` (if needed) + `click_on_screen('<label>')` directly instead of searching window titles.
+- Browser tab shortcuts & ATLAS self-check fast path (2026-12-28):
+  - `src/freefall/desktop/agent.py`: updated `SYSTEM_PROMPT` with explicit Chrome tab controls (`press_key('ctrl+w')` to close current tab with approval, `ctrl+1`..`ctrl+9` / `ctrl+tab` to switch tabs), web research (`search_web`), and dashboard check.
+  - `src/freefall/desktop/service.py`: added zero-LLM `_ATLAS_SELF_CHECK_RE` (*"is everything internally working fine"*, *"open your screen"*, *"check your status"*) that opens `http://127.0.0.1:8788/` in Chrome and reports live backend, control, STT, and last error status.
+  - Updated rule 4 in `src/freefall/desktop/agent.py` so typing/sending chat messages inside any open app (including Antigravity IDE) calls `type_into_field(target, text, press_enter=...)` directly instead of refusing.
+- Anti-hallucination guard for unexecuted actions (2026-12-28):
+  - Inspected live task log and confirmed tasks `#12`/`#13` (`"Clicked 'Get started'."`), `#14` (`"Pasted the image."`), and `#15` (`"Muted the system audio."`) completed with **`actions=[]`** (zero tool calls!).
+  - `src/freefall/desktop/agent.py`: added an action-claim check inside `AgentCore.run()` — if the model returns 0 tool calls while claiming an action succeeded (`clicked`, `pasted`, `closed`, `muted`, etc.), it retries once with an explicit correction prompt, and if it still calls 0 tools, fails honestly instead of reporting fake success.
+  - Added `test_agent_rejects_hallucinated_action_without_tool_call` in `tests/test_computer_use.py`.
+- Zero-LLM multi-window switching (`switch_other_window`) (2026-12-28):
+  - `src/freefall/tools/windows_ops.py`: added `switch_other_window(query)` to cycle to a different open window matching `query` (skips the current foreground `hwnd` — works for dual Antigravity IDE, Chrome, VS Code, or File Explorer windows).
+  - `src/freefall/desktop/service.py`: added `_OTHER_WINDOW_RE` fast path (*"switch to another tab/window/screen of antigravity"*, *"open the other window of chrome"*, etc.) with phonetic `"anti-gravity"` → `"antigravity"` normalization.
+  - Added `test_switch_other_window_skips_foreground` in `tests/test_windows_ops.py`.
+- Skydive upgrades: UIA-first clicking, post-action verification & web research tool (2026-12-28):
+  - `src/freefall/desktop/uia_fast.py`: added zero-extra-dep Windows UI Automation (`UIAutomationClient`) element lookup on the foreground window (`found: False` fallback to Gemini Vision).
+  - `src/freefall/desktop/computer_use.py`: added `screen_fingerprint()` (tiny `320px` q40 SHA-256) and `verify_screen_changed()` so every `click_on_screen` reports whether the screen actually changed.
+  - `src/freefall/tools/web_research.py`: added `research_web()` + `parse_ddg_lite()` (untrusted-data fenced, HTML/script stripped). Note: DuckDuckGo Lite returned `ConnectTimeout` on this network during live probe (13.3 s), so parser/fallback behavior is unit-tested cleanly.
+  - Wired all three into `src/freefall/desktop/agent.py` and added `tests/test_skydive_upgrades.py`.
+- Pill markdown cleanup & `Open full reply` button (2026-12-28):
+  - `src/freefall/desktop/overlay.py`: added `strip_markdown_for_pill()` to strip `**bold**`, headings, backticks, and markdown table separators (`|---|`) so long replies read cleanly in the pill, plus an inline **`Open full reply`** button whenever a reply is truncated with `…`.
+  - `src/freefall/desktop/app.py`: wired `on_open_dashboard` to open `http://127.0.0.1:8788/` in Google Chrome.
+  - Added `test_pill_strips_markdown_and_tables` in `tests/test_computer_use.py`.
+- Hard 1-tab-per-request guard & voice `"show full reply"` fast path (2026-12-28):
+  - `src/freefall/desktop/agent.py`: capped browser-opening tool calls (`open_url`, `search_web`, `search_youtube`, `play_youtube`) to **1 per run** so duplicate Chrome tabs can never open for a single query.
+  - `src/freefall/desktop/service.py`: added zero-LLM `_OPEN_FULL_REPLY_RE` (*"show full reply"*, *"open full reply"*, *"full answer"*, *"open reply"*, etc.) to open `http://127.0.0.1:8788/` in Chrome directly.
+  - Added `test_agent_opens_at_most_one_browser_tab_per_run` in `tests/test_skydive_upgrades.py`.
+- Short-term history cap & instant greeting fast path (2026-12-28):
+  - `src/freefall/desktop/agent.py`: capped injected short-term history to the last 4 turns at `240` chars each so one long itinerary never hijacks subsequent commands.
+  - `src/freefall/desktop/service.py`: added zero-LLM `_GREETING_RE` (*"hi"*, *"hello"*, *"hey"*, *"how are you"*, etc.) for instant replies with no LLM call.
+- Context Intelligence & Intent Resolution Upgrade (2026-12-28):
+  - Root cause fixed: `"Play the current video."` missed `_MEDIA_PAUSE_RE` and fell into greedy `_PLAY_YOUTUBE_RE`, opening a new Chrome tab searching YouTube for `"the current video"`.
+  - Added `src/freefall/desktop/context.py` (`ContextEngine`, `DesktopContext`, `BrowserContext`, `RecentTarget`): on-demand, TTL-cached (`1.5 s`) desktop/browser/active-tab/media-window snapshots plus `120 s` target continuity with `invalidate()`.
+  - Added `src/freefall/desktop/intent.py` (`resolve_intent`, `ResolvedIntent`): deterministic `< 1 ms` intent & reference resolver (`this`/`that`/`it`/`current`) handling `media_resume`, `media_pause`, `ambiguous_media`, `browser_back`, `browser_forward`, `browser_refresh`, `browser_close_tab` (approval-gated), `browser_scroll`, and `window_close_current` (approval-gated), plus structured `to_log_dict()` observability.
+  - Wired into `src/freefall/desktop/service.py` (with post-action `verify_screen_changed()` feedback and `last_intent` in `/api/status`) and reused by `src/freefall/desktop/agent.py`.
+  - Added `tests/test_context_intelligence.py` (**8 tests** covering resume vs search, follow-up continuity, ambiguity, browser-only guards, approvals, caching, and unchanged-screen reporting).
+- Platform upgrades: live news/research, Chrome CDP, Win32 system tray & LAN Android bridge (2026-12-28):
+  - `src/freefall/tools/web_research.py`: added verified live **Google News RSS** (`fetch_google_news`, `parse_rss_items`) + compliant **Wikipedia REST summary** fallback (zero API key, zero quota). Verified live on `"today's news"`, `"Sikkim trip"`, and `wiki:Sikkim` (all `OK=True`).
+  - `src/freefall/desktop/cdp.py`: added loopback-only Chrome DevTools Protocol adapter (reusing pinned `httpx` + `websockets`) with `list_tabs()`, `get_media_state()`, `set_media_playing()` (real DOM `paused` verification), `extract_page_text()` (untrusted-data fenced), and `launch_chrome_cdp()`. Wired into `service.py` (media resume/pause prefers verified CDP DOM when available) and `agent.py` (`read_open_browser_page`).
+  - `src/freefall/desktop/tray.py`: added zero-dep native Win32 `Shell_NotifyIconW` system tray icon with right-click menu (*Open Dashboard*, *Toggle Voice*, *Toggle Desktop Control*, *Exit ATLAS*) and wired into `app.py`.
+  - `src/freefall/server/lan_bridge.py`: added opt-in token-authenticated LAN bridge (`/lan/ping`, `/lan/pair`, `/lan/status`, `/lan/command`, `/lan/cancel`) backed by `PairingRegistry` (401 without paired bearer token, instant revoke, never leaks keys). Off by default; Android APK compilation still requires Android SDK on `D:\dev\android`.
+  - Added `tests/test_platform_upgrades.py`.
+- Dedicated organized Full View Reader (`/view`) & voice phrase fix (2026-12-28):
+  - Expanded `_OPEN_FULL_REPLY_RE` in `src/freefall/desktop/service.py` to match `"open in full view"`, `"show in full view"`, `"open full view"`, `"expand this"`, `"show details"`, etc. (pointing directly to `http://127.0.0.1:8788/view` in Chrome).
+  - Built editorial XSS-safe (zero `innerHTML` for dynamic content) Full View Reader (`src/freefall/desktop/static/view.{html,css,js}`) with proper headings, aligned tables, lists, safe `https://` links, optional Wikipedia hero thumbnail (`fetch_wikipedia_summary` returns `image_url`), structured **Sources & Headlines** cards, copy button, light/dark toggle, and live auto-refresh.
+  - Added `/view` and token-protected `/api/latest_view` in `src/freefall/desktop/app.py`, saved `last_research` in `agent.py`, and redirected the pill's **`Open full reply`** button straight to `/view`.
+  - Added `test_full_view_route_auth_and_voice_phrases` in `tests/test_platform_upgrades.py`.
+- Wake-from-pause & `"So full reply"` polish (2026-12-28):
+  - Diagnosed live `hf: "error"` with blank `hf_text` right after `#3 'stop'`; `whisper:small` cold load also measured `24.4 s` on CPU.
+  - `src/freefall/audio/handsfree.py`: kept paused state intact after empty/errored wake checks (never overwrites with `"Listening…"` or blank `"error"`), lowered wake floor (`-35` → `-40 dBFS`), and surfaced `type(exc).__name__` when an exception string is empty.
+  - `src/freefall/desktop/service.py`: lowered wake floor (`-40 dBFS`), widened `_VOICE_WAKE_RE` (`atlast`/`at last`/`adlas`/`atlis`/`start now`/`atlas wake up`), and added `"so"` phonetic variant to `_OPEN_FULL_REPLY_RE` (caught live from `#2 'So full reply.'`).
+- Task cancellation deadlock fix (2026-12-29):
+  - Diagnosed stuck task `#9 [WAITING_FOR_APPROVAL]` (`ctrl+w`) blocking subsequent commands with `task #9 is still running; cancel it first` while `hf: "error"`.
+  - `src/freefall/desktop/service.py`: checked `_CANCEL_TASK_RE` at the very top of both `submit_command()` and `start_command_async()` (always cancels instead of raising), added `_cleanup_stale_active_task()` for orphaned/timed-out approvals, widened `_CANCEL_TASK_RE` (`forget it`, `never mind`, `skip it`, etc.), and emitted pill confirmation on cancel.
+  - `src/freefall/desktop/overlay.py` + `app.py`: added inline **`Cancel Task`** button on any `"still running"` error pill wired directly to `cancel_active_task_only()`.
+  - Added `test_cancel_command_and_orphaned_approval_auto_cleanup` in `tests/test_context_intelligence.py`.
+- Media clause intent fix, STT prompt tuning & `"Playing ..."` anti-hallucination (2026-12-29):
+  - Inspected live task log showing `#6 'Play the current song which is on crone tap.'` opened a YouTube search literally for that phrase, `#10 'resume this song which is on youtube'` failed, `#5/#7/#8` misheard `"Play the song"` as `"Ladies on"` / `"Let the song"`, and `#7/#9` hallucinated `Playing "..."` with `actions=[]`.
+  - `src/freefall/desktop/intent.py`: added trailing context-clause support (`_CTX_TAIL`: `"which is on Chrome tab"`, `"in Chrome"`, `"which is on youtube"`, etc.) to `_RESUME_CURRENT_MEDIA_RE` and `_PAUSE_CURRENT_MEDIA_RE`.
+  - `src/freefall/desktop/service.py`: guarded `_PLAY_YOUTUBE_RE` against literal `"current song"` / `"chrome tab"` / `"crone tap"` queries and added `"Play the song, Pause the song, Resume the song, Chrome tab"` to `STT_VOCAB_PROMPT`.
+  - `src/freefall/desktop/agent.py`: extended anti-hallucination check to catch `Playing "..."` / `I've started playing` claims with 0 tool calls.
+- Structural anti-hallucination upgrade (`tool_choice="required"`) & `"Play the next song"` fix (2026-12-29):
+  - Inspected live task log: `#2 'Twist to Firefox.' -> 'Switching to Firefox.' | actions=[]` slipped past past-tense guard, and `#1 'Play the next song.'` opened a YouTube search literally for `"the next song"`.
+  - `src/freefall/desktop/agent.py`: caught **both** past-tense and present-continuous action claims (`switching`, `opening`, `closing`, `playing`, `clicking`, `pasting`, etc.) with 0 tool calls, and retried with **`tool_choice="required"`** at the API level (Groq + Gemini) so the model must emit a real tool call or fail honestly.
+  - `src/freefall/desktop/service.py`: extended `_MEDIA_NAV_RE` to match `"Play the next song"` / `"Play the previous song"`, guarded `_PLAY_YOUTUBE_RE` against `"next song"` / `"previous song"`, and added Firefox/Switch phrases to `STT_VOCAB_PROMPT`.
+  - Added regression tests in `tests/test_computer_use.py` and `tests/test_context_intelligence.py`.
+- In-place current-tab navigation, window-name cleanup & `"ATLAS"` barge-in while thinking (2026-12-29):
+  - Inspected live task log: `#80-#82 'Switch back to Chrome window.'` failed because filler wasn't stripped (`'back to Chrome window'`), and `#79 'Now search the song on this current tab, Akhiyaan Gulaab.'` opened a new Chrome tab.
+  - `src/freefall/tools/windows_ops.py`: added `clean_window_query()` (`'back to Chrome window'` → `'Chrome'`) and allowed single-app disambiguation in `switch_window()` (top Z-order window, skipping `ATLAS Pill`).
+  - `src/freefall/desktop/computer_use.py` + `agent.py` + `service.py`: added `navigate_current_tab(url)` (`Ctrl+L` → safe `http(s)` URL → `Enter` + screen-change check), `current_tab` parameter on browser tools, and `_SEARCH_CURRENT_TAB_RE` fast path (navigates active YouTube/Chrome tab in-place!).
+  - `src/freefall/desktop/service.py`: saying **`"ATLAS"`** / **`"Hey ATLAS"`** / **`"Start"`** while a task is `Thinking…` now **interrupts/cancels** it immediately and switches back to **`Listening…`**.
+  - Added 2 regression tests in `tests/test_context_intelligence.py`.
+- Premature-endpointing & `"ATLAS, <command>"` prefix fix (2026-12-29):
+  - Diagnosed live tasks `#2-#4` showing repeated standalone `'Atlas' -> 'Listening resumed'` cuts because `hangover_ms=450` ended utterances during natural breathing pauses and wake acks drained queued audio.
+  - `src/freefall/audio/handsfree.py` + `service.py`: raised `hangover_ms` (`450` → **`850 ms`**) and `noise_escape_ms` (`750` → **`1,200 ms`**), lowered `POST_REPLY_COOLDOWN_S` (`0.35` → **`0.25 s`**), stopped draining queued audio after wake acks, and added `_LEADING_WAKE_PREFIX_RE` so `"ATLAS, <command>"` wakes and executes in one turn.
+  - Added `test_leading_atlas_prefix_executes_command_immediately` in `tests/test_desktop_voice.py`.
+- `"ATLAS"` mid-thinking barge-in & turn-cancellation fix (2026-12-29):
+  - Root causes fixed: (1) `_handle_voice_approval()` unconditionally passed `_APPROVAL_STT_PROMPT` (`"Approve, Deny, Yes, No..."`) instead of a wake/interrupt prompt while thinking; (2) `is_waiting_approval` returned `False` while command 1 was still transcribing before `_active_task_id` was created; (3) `cancel_active_task_only()` only cancelled `_active_job` and never cancelled `HandsFreeVoiceLoop._turn_task`, leaving `_busy=True` so the mic stayed locked until the slow LLM finished; (4) `_run_approval` flashed a bogus `"click Approve/Deny"` pill on STT errors during thinking; (5) `"ATLAS, <command>"` while thinking wasn't matched.
+  - `src/freefall/audio/handsfree.py`: added `is_busy`, `interrupt_turn()` (cancels `_turn_task`, resets `_busy`/`_paused_until`), `replace_turn()`, task-identity guard in `_run_turn` `finally:`, and removed non-approval `"click Approve/Deny"` error emit in `_run_approval`.
+  - `src/freefall/desktop/service.py`: added `_INTERRUPT_STT_PROMPT`, kept interrupt VAD active whenever `not self.voice_paused`, wired `interrupt_turn()` into `cancel_active_task_only()`, handled STT errors cleanly when `pending is None`, and supported both bare `"ATLAS"` (interrupt & unlock) and `"ATLAS, <command>"` (interrupt & run immediately) during thinking.
+  - Added `test_handsfree_interrupt_while_thinking_cancels_turn_and_unlocks` and `test_voice_atlas_interrupts_thinking_uses_interrupt_prompt_and_replaces_turn`; verified **`44 passed, 0 failed in 8.29 s`**.
+- Window fast paths & inline open-window context (2026-12-25):
+  - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
+  - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.
+  - Injected compact live `Open windows:` list (~40 tokens, untrusted-fenced) into `AgentCore.run()` and capped Gemini fallback `max_tokens=180`.
+  - Verified Groq `qwen/qwen3.8-27b` quota reset (`HTTP 200`, `rem_tok=7,979`, `rem_req=27`).
+
+## Known Issues & Test Results
+- Full `pytest` run 1 timed out at 900 s in `tests/test_gate_backtracking.py::test_every_deny_pattern_stays_linear_on_adversarial_repeats` (ran concurrently with `bench_speed.py`).
+- Full `pytest` run 2 (excluding that sweep) progressed past 32% with 0 assertion failures, then hit the 120 s `hang_guard` inside `tests/test_gate_always_ask_everyday_and_focus.py` (`replay_now` → `always_ask_category`).
+- `tests/test_voice_local.py` explicitly asserts `"audio stays on this Mac"` / `"not on this Mac"`, so upstream CLI wording in `src/freefall/cli.py` was left untouched to preserve test compatibility.
+- Workspace resides inside `OneDrive` (`c:\Users\LENOVO\OneDrive\Desktop\ATLAS`), which can add filesystem/Defender overhead during heavy test runs and Cargo builds.
+
+## Explicit Blockers
+1. **Windows Rust/MSVC blocker resolved** (2026-12-25) — `clients/windows/` compiles and passes 101/101 tests on Windows 11. Note: the VS installer exited with `2148734267` (no non-empty error log), so running Visual Studio Installer → **Repair** is optional only if any C++ component is ever missing.
+2. **Android SDK (`ANDROID_HOME`/`ANDROID_SDK_ROOT`), `adb`, and `gradle` are not configured** — required for Phase 4–5 Android builds and device/emulator testing (recommended on `D:\dev\android`).
+
+## Next Steps (Pending User Approval)
+- **Phase 2 — Voice & Performance Optimization**:
+  - Implement modular `src/freefall/audio/tts.py` (local Windows SAPI/OneCore default + optional streaming cloud TTS) with unit tests and barge-in cancellation.
+  - Run isolated `bench_speed.py` baseline (no concurrent load) and optionally measure real Gemini latency (`GEMINI_API_KEY` is already set; will incur small API usage).
+  - Add `src/freefall/tasks/state.py` (explicit 8-state task lifecycle wrapping `TaskStore`) without breaking `protocol/freefall-protocol.v1.json`.
+  - Evaluate installing `freefall[voice]` (`sounddevice==0.5.6`) for Python mic testing on Windows while Rust/MSVC setup is pending.

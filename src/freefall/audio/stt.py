@@ -121,13 +121,22 @@ KEYLESS_VENDORS = {"openai-compatible"}
 
 
 class OpenAITranscription:
-    def __init__(self, model: str, api_key: str | None, base_url: str, vendor: str = "openai", language: str = ""):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        vendor: str = "openai",
+        language: str = "",
+        prompt: str = "",
+    ):
         self.model = model
         self.vendor = vendor
         self.name = f"{vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
         self.language = normalize_language(language)
+        self.prompt = (prompt or "").strip()
         self.last_ms = 0.0
         self.last_request: dict[str, str] = {}  # form fields of the last call (tests, logs); never the key
 
@@ -135,6 +144,9 @@ class OpenAITranscription:
         data = {"model": self.model, "response_format": "json"}
         if self.language:
             data["language"] = self.language
+        if self.prompt:
+            data["prompt"] = self.prompt
+            data["temperature"] = "0"
         return data
 
     @property

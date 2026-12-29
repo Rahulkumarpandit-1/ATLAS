@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ATLAS — Freefall Assistant</title>
+  <link rel="stylesheet" href="/static/styles.css">
+  <script>window.__ATLAS_TOKEN__ = "__ATLAS_TOKEN__";</script>
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="dot" id="statusDot"></span>
+        <strong>ATLAS</strong>
+        <span class="badge subtle" id="modeBadge">DRY-RUN</span>
+        <span class="badge subtle" id="backendBadge">CHECKING…</span>
+        <span class="badge subtle" id="stateBadge">IDLE</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="controlToggleBtn" class="btn ghost" type="button" title="Allow ATLAS to click, type, press keys, and scroll in visible apps (risky actions always ask first)">Control: Off</button>
+        <button id="micBadgeBtn" class="btn ghost" type="button" title="Toggle voice input">Mic: Off</button>
+        <button id="stopBtn" class="btn danger" type="button" title="Stop active task and speech">Stop</button>
+        <button id="themeBtn" class="btn ghost" type="button" title="Toggle theme">Light</button>
+      </div>
+    </header>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="assistant" type="button">Assistant</button>
+      <button class="tab" data-tab="tasks" type="button">Tasks</button>
+      <button class="tab" data-tab="memory" type="button">Memory</button>
+      <button class="tab" data-tab="windows" type="button">Windows</button>
+      <button class="tab" data-tab="devices" type="button">Devices</button>
+      <button class="tab" data-tab="settings" type="button">Settings</button>
+    </nav>
+    <p class="error-banner" id="globalError" hidden></p>
+
+    <main class="main">
+      <!-- Assistant view -->
+      <section class="panel active" id="tab-assistant">
+        <div class="chat" id="chatList" aria-live="polite">
+          <div class="empty-hint">
+            <p><strong>Ready on Windows 11 (dry-run mode).</strong></p>
+            <p>Try deterministic local commands like <code>list windows</code>, <code>remember editor = VS Code</code>, or ask a screen question using your selected model.</p>
+          </div>
+        </div>
+
+        <div class="card approval-card" id="approvalCard" hidden>
+          <div class="card-row">
+            <div>
+              <span class="badge warn">APPROVAL REQUIRED</span>
+              <strong id="approvalText"></strong>
+            </div>
+            <div class="row-actions">
+              <button id="approveBtn" class="btn primary" type="button">Approve</button>
+              <button id="denyBtn" class="btn danger" type="button">Deny</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="quick-bar">
+          <button class="chip" type="button" data-quick="What is on my screen right now?">What's on my screen?</button>
+          <button class="chip" type="button" data-quick="list windows">List windows</button>
+          <button class="chip" type="button" data-quick="open youtube on chrome">YouTube</button>
+          <button class="chip" type="button" data-quick="open whatsapp">WhatsApp</button>
+        </div>
+
+        <div class="voice-bar" id="voiceBar" hidden>
+          <span class="wave"><i></i><i></i><i></i><i></i></span>
+          <span id="voicePreview">Listening…</span>
+        </div>
+
+        <form class="composer" id="commandForm">
+          <button id="micBtn" class="btn icon" type="button" aria-label="Click to talk" title="Click to talk (uses browser speech recognition when available)">Mic</button>
+          <input id="commandInput" type="text" placeholder="Type or speak a command…" autocomplete="off">
+          <button class="btn primary" type="submit" id="sendBtn">Send</button>
+        </form>
+      </section>
+
+      <!-- Tasks view -->
+      <section class="panel" id="tab-tasks">
+        <div class="panel-head">
+          <h2>Task Execution</h2>
+          <div class="row-actions">
+            <button id="cancelTaskBtn" class="btn danger" type="button">Cancel Active</button>
+            <button id="clearTasksBtn" class="btn ghost" type="button">Clear Finished</button>
+          </div>
+        </div>
+        <div id="taskList" class="stack"></div>
+      </section>
+
+      <!-- Memory view -->
+      <section class="panel" id="tab-memory">
+        <div class="panel-head">
+          <h2>Personal Memory</h2>
+          <button id="clearMemoryBtn" class="btn danger" type="button">Clear Persistent</button>
+        </div>
+        <p class="hint">Stored locally in SQLite and fenced as untrusted data. Secret-looking values are automatically refused.</p>
+        <form class="inline-form" id="memoryForm">
+          <select id="memKind">
+            <option value="preference">Preference</option>
+            <option value="approved_note">Approved Note</option>
+          </select>
+          <input id="memKey" type="text" placeholder="Key (e.g. editor)" required>
+          <input id="memValue" type="text" placeholder="Value (e.g. VS Code)" required>
+          <button class="btn primary" type="submit">Save</button>
+        </form>
+        <div id="memoryList" class="stack"></div>
+      </section>
+
+      <!-- Windows view -->
+      <section class="panel" id="tab-windows">
+        <div class="panel-head">
+          <h2>Open Windows</h2>
+          <button id="refreshWindowsBtn" class="btn ghost" type="button">Refresh</button>
+        </div>
+        <div id="windowList" class="stack"></div>
+      </section>
+
+      <!-- Devices & Pairing view -->
+      <section class="panel" id="tab-devices">
+        <div class="panel-head">
+          <h2>Paired Devices (LAN Opt-In)</h2>
+          <button id="genPairCodeBtn" class="btn primary" type="button">Generate Pairing Code</button>
+        </div>
+        <p class="hint">Server remains loopback-only by default. Pairing requires explicit approval here; only SHA-256 token hashes are stored on disk.</p>
+        <div class="card" id="pairCodeBox" hidden>
+          <div class="card-row">
+            <span>One-time code: <strong id="pairCodeText"></strong></span>
+            <span class="badge warn" id="pairCodeExpiry"></span>
+          </div>
+        </div>
+        <h3>Pending Approvals</h3>
+        <div id="pendingDevicesList" class="stack"></div>
+        <h3>Paired Devices</h3>
+        <div id="pairedDevicesList" class="stack"></div>
+      </section>
+
+      <!-- Settings view -->
+      <section class="panel" id="tab-settings">
+        <h2>Settings & Privacy</h2>
+        <div class="settings-grid">
+          <div class="card">
+            <h3>Model Provider & Mode</h3>
+            <label for="providerSelect">Active planner</label>
+            <select id="providerSelect"></select>
+            <label for="modeSelect">Execution mode (Drive requires consent dialog)</label>
+            <select id="modeSelect">
+              <option value="dry-run">dry-run (plan only, post nothing)</option>
+              <option value="background">background (one app, pointer untouched)</option>
+            </select>
+            <label for="targetAppInput">Target app for Private/Background mode (exe name)</label>
+            <input id="targetAppInput" type="text" placeholder="e.g. notepad or CalculatorApp">
+            <button id="saveProviderBtn" class="btn primary" type="button">Save Settings</button>
+            <p class="hint" id="backendHint">Cloud providers send screen frames and task text only when you run a task.</p>
+          </div>
+
+          <div class="card">
+            <h3>Voice Input (STT)</h3>
+            <label for="micDeviceSelect">Microphone (avoid Bluetooth HFP for best accuracy)</label>
+            <select id="micDeviceSelect"></select>
+            <label for="sttLangSelect">Spoken language</label>
+            <select id="sttLangSelect">
+              <option value="en">English (en) — recommended</option>
+              <option value="hi">Hindi (hi)</option>
+              <option value="auto">Auto-detect</option>
+            </select>
+            <button id="saveMicBtn" class="btn primary" type="button">Apply Mic Settings</button>
+            <p class="hint" id="sttHint">Groq Whisper STT ready (works in Firefox, Chrome, and Edge).</p>
+          </div>
+
+          <div class="card">
+            <h3>Voice Output (TTS)</h3>
+            <label class="check"><input type="checkbox" id="ttsEnabled"> Speak replies aloud</label>
+            <label for="ttsVoice">Voice</label>
+            <select id="ttsVoice"></select>
+            <label for="ttsSpeed">Speed: <span id="ttsSpeedVal">1.0×</span></label>
+            <input id="ttsSpeed" type="range" min="0.5" max="2.0" step="0.1" value="1.0">
+            <div class="row-actions">
+              <button id="saveTtsBtn" class="btn primary" type="button">Apply</button>
+              <button id="testTtsBtn" class="btn ghost" type="button">Test</button>
+              <button id="stopTtsBtn" class="btn danger" type="button">Stop Speech</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>API Keys (Windows Credential Manager)</h3>
+            <p class="hint">Keys are saved in OS-protected Credential Manager and never returned to this UI.</p>
+            <div id="keysList" class="stack compact"></div>
+            <form class="inline-form wrap" id="keyForm">
+              <select id="keyNameSelect"></select>
+              <input id="keyValueInput" type="password" placeholder="Paste API key" autocomplete="off" required>
+              <button class="btn primary" type="submit">Store Key</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <h3>Privacy Controls</h3>
+            <p class="hint">Loopback-only server (<code>127.0.0.1</code>) protected by an ephemeral session token. Microphone never records continuously in the background.</p>
+            <div class="row-actions">
+              <button id="clearChatBtn" class="btn danger" type="button">Clear Conversation</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
