@@ -1,4 +1,4 @@
-"""Tests for Skydive-style upgrades: web research parser, UIA lookup, and screen verification."""
+"""Tests for ATLAS upgrades: web research parser, UIA lookup, and screen verification."""
 
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
-# AGENTS.md — Development Rules for Freefall Personal Assistant (ATLAS)
+# AGENTS.md — Development Rules for ATLAS Personal Assistant
 
-This repository is a personal, cross-platform evolution of the open-source [Freefall](https://github.com/walidboulanouar/freefall) project (`v0.3.1`, commit `cc6e56b`), targeting **Windows 11 desktop** and **Android mobile**.
+This repository is the **ATLAS** personal AI voice & computer-use assistant, targeting **Windows 11 desktop** and **Android mobile**.
 
 ## Core Rules
 
@@ -28,9 +28,9 @@ This repository is a personal, cross-platform evolution of the open-source [Free
 
 ## Key References
 
-- Upstream README & installation: [README.md](README.md)
-- Upstream security guarantees: [SECURITY.md](SECURITY.md)
-- Upstream committed benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
+- Project README & setup: [README.md](README.md)
+- Security guarantees: [SECURITY.md](SECURITY.md)
+- Committed benchmarks: [BENCHMARKS.md](BENCHMARKS.md)
 - Wire contract: [protocol/README.md](protocol/README.md)
 - Monorepo client layout: [clients/MONOREPO.md](clients/MONOREPO.md)
 - Project docs: `docs/ARCHITECTURE.md`, `docs/WINDOWS.md`, `docs/ANDROID.md`, `docs/VOICE.md`, `docs/SECURITY.md`, `docs/PERFORMANCE.md`, `docs/COMMUNICATION.md`, `docs/ROADMAP.md`, `docs/PROGRESS.md`

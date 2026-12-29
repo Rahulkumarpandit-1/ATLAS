@@ -13,7 +13,7 @@
 - **TTS**: **macOS only** (`AVSpeechSynthesizer` in `app/Sources/FreefallClient/Speech.swift`).
 
 ## Implemented in Phase 2 & Desktop Integration
-- **Skydive-style hands-free voice loop (`src/freefall/audio/handsfree.py`)** — reuses Freefall's own `EnergyVAD` (`hangover_ms=650`, `noise_escape_ms=750`, echo guard). Press **`Ctrl+Alt+Space`** (or click **Mic**) **ONCE** to start continuous listening: automatic end-of-speech transcribes and executes with **zero second press**, shows replies in the floating top-center pill, and **automatically resumes listening** for your next command until you press **`Ctrl+Alt+Space`** / **Stop**.
+- **Hands-free voice loop (`src/freefall/audio/handsfree.py`)** — reuses `EnergyVAD` (`hangover_ms=850`, `noise_escape_ms=1200`, echo guard). Press **`Ctrl+Alt+Space`** (or click **Mic**) **ONCE** to start continuous listening: automatic end-of-speech transcribes and executes with **zero second press**, shows replies in the floating top-center pill, and **automatically resumes listening** for your next command until you press **`Ctrl+Alt+Space`** / **Stop**.
 - **Browser-agnostic Windows Mic (`src/freefall/audio/recorder.py`)** — explicit opt-in 16 kHz mono PCM16 via pinned `sounddevice==0.5.6`, mic device picker (flags Bluetooth HFP earbuds), `en`/`hi`/`auto` language lock, and `-48 dBFS` silence gate. Works in **Firefox, Chrome, and Edge**.
 - **Groq Whisper STT auto-selected** (`groq:whisper-large-v3-turbo`) when `GROQ_API_KEY` is in Windows Credential Manager or env, with fallback to OpenAI or Gemini STT.
 - **Modular TTS (`src/freefall/audio/tts.py`)** — zero extra dependencies:

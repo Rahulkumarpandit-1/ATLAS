@@ -1,5 +1,5 @@
 @echo off
-title ATLAS — Freefall Personal Assistant
+title ATLAS — Personal AI Assistant
 set "SCRIPT_DIR=%~dp0"
 set "FREEFALL_WINDOWS_BIN=D:\dev\ft\release\freefall-windows.exe"
 set "FREEFALL_MODELS_DIR=D:\dev\freefall-models"

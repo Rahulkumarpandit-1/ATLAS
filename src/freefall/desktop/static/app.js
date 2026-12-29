@@ -255,7 +255,7 @@
   $("stopBtn").addEventListener("click", stopAll);
   $("cancelTaskBtn").addEventListener("click", stopAll);
 
-  // ---- Voice (Skydive-style hands-free EnergyVAD loop: auto-sends on silence & stays listening!) ----
+  // ---- Voice (hands-free EnergyVAD loop: auto-sends on silence & stays listening!) ----
   let listening = false;
 
   function setMicUI(on, preview = "Listening… speak naturally (auto-sends when you pause)") {

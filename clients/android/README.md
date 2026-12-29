@@ -1,4 +1,4 @@
-# Freefall ATLAS — Android Companion App (Scaffold)
+# ATLAS — Android Companion App (Scaffold)
 
 > **Status:** Source scaffold only (**not yet compiled or tested** — Android SDK, `adb`, and Gradle are not configured on this machine yet). Do **not** claim Android features work until built and verified on a real Android device or emulator.
 
@@ -14,7 +14,7 @@
 - Native **Kotlin + Jetpack Compose (Material 3, dark default)** — not a shrunken desktop UI.
 - Explicitly distinguishes three modes in the header and controls:
   - `LOCAL_PHONE` — supported on-device intents (launch apps, open URLs, notifications, timers).
-  - `REMOTE_WINDOWS` — authenticated LAN `wss://` companion talking to the paired Windows Freefall brain (`src/freefall/server/pairing.py`).
+  - `REMOTE_WINDOWS` — authenticated LAN `wss://` companion talking to the paired Windows ATLAS brain (`src/freefall/server/pairing.py`).
   - `DISCONNECTED` — offline / awaiting pairing or reconnect.
 - Respects Android privacy limits:
   - Requests only `INTERNET`, `RECORD_AUDIO`, and `POST_NOTIFICATIONS`.

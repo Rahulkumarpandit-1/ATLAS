@@ -1,4 +1,4 @@
-"""Skydive-style Windows computer-use primitives reusing Freefall's WindowsBackend.
+"""Windows computer-use primitives for ATLAS reusing the native WindowsBackend.
 
 Reuses:
 - `freefall.act.windows.WindowsBackend` (tagged SendInput, 15 ms/char typing pacing)

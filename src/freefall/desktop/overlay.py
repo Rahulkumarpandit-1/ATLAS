@@ -1,4 +1,4 @@
-"""Skydive-style always-on-top floating pill for Windows (stdlib tkinter).
+"""Always-on-top floating pill for ATLAS on Windows (stdlib tkinter).
 
 Shows while listening, thinking, displaying replies, or requesting inline
 approval / Desktop Control activation — never steals focus from WhatsApp,

@@ -26,7 +26,7 @@ def test_parse_browser_title_extracts_site_and_media_flag():
     assert yt.site == "youtube"
     assert yt.is_media_site is True
 
-    gh = parse_browser_title("Freefall Repo - GitHub - Mozilla Firefox", hwnd=2)
+    gh = parse_browser_title("ATLAS Repo - GitHub - Mozilla Firefox", hwnd=2)
     assert gh is not None
     assert gh.browser == "firefox"
     assert gh.site == "github"

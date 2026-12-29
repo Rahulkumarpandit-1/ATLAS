@@ -1,4 +1,4 @@
-"""Tests for Skydive-style hands-free VAD voice loop (no hardware mic needed)."""
+"""Tests for ATLAS hands-free VAD voice loop (no hardware mic needed)."""
 
 from __future__ import annotations
 

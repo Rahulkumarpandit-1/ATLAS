@@ -1,4 +1,4 @@
-"""Unit tests for Skydive-style computer-use primitives and safety gates (no real clicks)."""
+"""Unit tests for ATLAS computer-use primitives and safety gates (no real clicks)."""
 
 from __future__ import annotations
 

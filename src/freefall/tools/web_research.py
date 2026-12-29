@@ -24,7 +24,7 @@ GNEWS_TOP_URL = "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en"
 GNEWS_SEARCH_URL = "https://news.google.com/rss/search"
 DDG_LITE_URL = "https://lite.duckduckgo.com/lite/"
 WIKI_SUMMARY_URL = "https://en.wikipedia.org/api/rest_v1/page/summary/"
-USER_AGENT = "ATLAS-Personal-Assistant/0.3 (https://github.com/walidboulanouar/freefall)"
+USER_AGENT = "ATLAS-Personal-Assistant/1.0 (https://github.com/Rahulkumarpandit-1/ATLAS)"
 
 MAX_RESULTS = 6
 MAX_SNIPPET_CHARS = 240

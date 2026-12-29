@@ -49,7 +49,7 @@ flowchart LR
 
 ## Planned Incremental Extensions (Phases 1–5)
 
-We extend Freefall with small, focused modules without breaking existing macOS/Linux/protocol behavior:
+We extend ATLAS with small, focused modules without breaking existing macOS/Linux/protocol behavior:
 
 | Module | Phase | Responsibility |
 |---|---|---|

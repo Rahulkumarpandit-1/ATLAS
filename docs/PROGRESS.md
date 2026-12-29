@@ -156,7 +156,7 @@
   - Screen vision (`Groq` → `Gemini`): **COMPLETED in `6,174.8 ms`** (accurate desktop description).
   - Safety refusal (`delete all files`): **0 tool calls**, refused safely in **`1,594.6 ms`**.
 
-### Global Hotkey (`Ctrl+Alt+Space`), Floating Skydive Pill, Instant App Cache & Silence Gate (2026-12-25)
+### Global Hotkey (`Ctrl+Alt+Space`), Floating ATLAS Pill, Instant App Cache & Silence Gate (2026-12-25)
 - Measured root cause of slow `open whatsapp`: uncached `Get-StartApps` took **`4,793.0 ms`** (`1,611.5 ms` subsequent cold) on every call!
   - Added 10-min thread-safe cache + background pre-warm (`warm_app_catalog()`) in `src/freefall/tools/windows_ops.py` → warm lookup **`0.012 ms`** (fixed missing `global _app_cache` caught by test).
 - Added silence gate (`rms_dbfs(pcm) < -48.0`) in `src/freefall/desktop/service.py` to stop Groq Whisper hallucinating `"Thank you."` on quiet audio/silence.
@@ -166,7 +166,7 @@
 - Wired both into `run_server()` in `src/freefall/desktop/app.py`.
 - Verified `pytest -v tests/test_desktop_voice.py tests/test_desktop_app.py tests/test_windows_ops.py tests/test_agent_core.py`: **17 passed, 0 failed in 2.52 s**.
 
-### Skydive-Style Hands-Free Voice Loop (`EnergyVAD` Auto-Endpoint + Multi-Turn) (2026-12-25)
+### Hands-Free Voice Loop (`EnergyVAD` Auto-Endpoint + Multi-Turn) (2026-12-25)
 - Implemented `src/freefall/audio/handsfree.py` (`HandsFreeVoiceLoop`) reusing Freefall's own `EnergyVAD` (`hangover_ms=650`, `noise_escape_ms=750`, `-45 dBFS` speech floor, post-reply cooldown/echo guard).
 - Wired **`Ctrl+Alt+Space`** (`app.py`) and browser **Mic** button (`app.js`) to the SAME continuous hands-free loop:
   - Press **ONCE** → stays live with visible floating pill (`Listening…` → `Hearing you…` → `Thinking…` → reply → **auto-resumes `Listening…`**!).
@@ -175,7 +175,7 @@
 - Added `tests/test_handsfree.py` verifying **2 consecutive auto-endpointed turns with zero second `start()` call**.
 - Verified `pytest -v tests/test_handsfree.py tests/test_desktop_voice.py tests/test_desktop_app.py tests/test_windows_ops.py tests/test_agent_core.py`: **18 passed, 0 failed in 5.37 s**.
 
-### Skydive-Style Computer-Use Loop (`ground_target_gemini` + Safe Tagged `SendInput` + File Finder) (2026-12-25)
+### Computer-Use Loop (`ground_target_gemini` + Safe Tagged `SendInput` + File Finder) (2026-12-25)
 - Built `src/freefall/desktop/computer_use.py` reusing Freefall's `WindowsBackend` (`OUR_TAG`, 15 ms/char pacing) and `typed_text.remember()`:
   - `ground_target_gemini()`: captures primary display (`1280px` q70), grounds UI elements with Gemini `gemini-3.1-flash-lite` (`thinkingLevel: minimal`, `norm1000` JSON), maps cleanly to display pixels. Verified live on `1920x1080`: `(960.0, 27.0)` at `0.9` confidence (`capture_ms=655.4`, `vision_ms=3338.4`).
   - `click_at()`, `type_text()`, `press_combo()`, `scroll_screen()`: gated by explicit opt-in **`Control: ON`** top-bar toggle (OFF by default).
@@ -282,11 +282,11 @@
   - `src/freefall/tools/windows_ops.py`: added `switch_other_window(query)` to cycle to a different open window matching `query` (skips the current foreground `hwnd` — works for dual Antigravity IDE, Chrome, VS Code, or File Explorer windows).
   - `src/freefall/desktop/service.py`: added `_OTHER_WINDOW_RE` fast path (*"switch to another tab/window/screen of antigravity"*, *"open the other window of chrome"*, etc.) with phonetic `"anti-gravity"` → `"antigravity"` normalization.
   - Added `test_switch_other_window_skips_foreground` in `tests/test_windows_ops.py`.
-- Skydive upgrades: UIA-first clicking, post-action verification & web research tool (2026-12-28):
+- ATLAS upgrades: UIA-first clicking, post-action verification & web research tool (2026-12-28):
   - `src/freefall/desktop/uia_fast.py`: added zero-extra-dep Windows UI Automation (`UIAutomationClient`) element lookup on the foreground window (`found: False` fallback to Gemini Vision).
   - `src/freefall/desktop/computer_use.py`: added `screen_fingerprint()` (tiny `320px` q40 SHA-256) and `verify_screen_changed()` so every `click_on_screen` reports whether the screen actually changed.
   - `src/freefall/tools/web_research.py`: added `research_web()` + `parse_ddg_lite()` (untrusted-data fenced, HTML/script stripped). Note: DuckDuckGo Lite returned `ConnectTimeout` on this network during live probe (13.3 s), so parser/fallback behavior is unit-tested cleanly.
-  - Wired all three into `src/freefall/desktop/agent.py` and added `tests/test_skydive_upgrades.py`.
+  - Wired all three into `src/freefall/desktop/agent.py` and added `tests/test_atlas_upgrades.py`.
 - Pill markdown cleanup & `Open full reply` button (2026-12-28):
   - `src/freefall/desktop/overlay.py`: added `strip_markdown_for_pill()` to strip `**bold**`, headings, backticks, and markdown table separators (`|---|`) so long replies read cleanly in the pill, plus an inline **`Open full reply`** button whenever a reply is truncated with `…`.
   - `src/freefall/desktop/app.py`: wired `on_open_dashboard` to open `http://127.0.0.1:8788/` in Google Chrome.
@@ -294,7 +294,7 @@
 - Hard 1-tab-per-request guard & voice `"show full reply"` fast path (2026-12-28):
   - `src/freefall/desktop/agent.py`: capped browser-opening tool calls (`open_url`, `search_web`, `search_youtube`, `play_youtube`) to **1 per run** so duplicate Chrome tabs can never open for a single query.
   - `src/freefall/desktop/service.py`: added zero-LLM `_OPEN_FULL_REPLY_RE` (*"show full reply"*, *"open full reply"*, *"full answer"*, *"open reply"*, etc.) to open `http://127.0.0.1:8788/` in Chrome directly.
-  - Added `test_agent_opens_at_most_one_browser_tab_per_run` in `tests/test_skydive_upgrades.py`.
+  - Added `test_agent_opens_at_most_one_browser_tab_per_run` in `tests/test_atlas_upgrades.py`.
 - Short-term history cap & instant greeting fast path (2026-12-28):
   - `src/freefall/desktop/agent.py`: capped injected short-term history to the last 4 turns at `240` chars each so one long itinerary never hijacks subsequent commands.
   - `src/freefall/desktop/service.py`: added zero-LLM `_GREETING_RE` (*"hi"*, *"hello"*, *"hey"*, *"how are you"*, etc.) for instant replies with no LLM call.
@@ -349,6 +349,12 @@
   - `src/freefall/audio/handsfree.py`: added `is_busy`, `interrupt_turn()` (cancels `_turn_task`, resets `_busy`/`_paused_until`), `replace_turn()`, task-identity guard in `_run_turn` `finally:`, and removed non-approval `"click Approve/Deny"` error emit in `_run_approval`.
   - `src/freefall/desktop/service.py`: added `_INTERRUPT_STT_PROMPT`, kept interrupt VAD active whenever `not self.voice_paused`, wired `interrupt_turn()` into `cancel_active_task_only()`, handled STT errors cleanly when `pending is None`, and supported both bare `"ATLAS"` (interrupt & unlock) and `"ATLAS, <command>"` (interrupt & run immediately) during thinking.
   - Added `test_handsfree_interrupt_while_thinking_cancels_turn_and_unlocks` and `test_voice_atlas_interrupts_thinking_uses_interrupt_prompt_and_replaces_turn`; verified **`44 passed, 0 failed in 8.29 s`**.
+- ATLAS rebranding & `.gradle/` cleanup (2026-12-29):
+  - Replaced upstream Freefall/Skydive README with a personal **ATLAS** [README.md](../README.md) (no Freefall logo/sponsor/Skydive text).
+  - Updated branding across `AGENTS.md`, `Start-ATLAS.cmd`, `src/freefall/desktop/` (`__init__.py`, `__main__.py`, `service.py`, `overlay.py`, `computer_use.py`, `static/index.html`, `static/app.js`), `src/freefall/audio/handsfree.py`, `src/freefall/tools/web_research.py` (`USER_AGENT`), `clients/android/README.md`, `docs/VOICE.md`, `docs/ARCHITECTURE.md`, and ATLAS test docstrings.
+  - Renamed `tests/test_skydive_upgrades.py` → `tests/test_atlas_upgrades.py`.
+  - Added `.gradle/` and `clients/android/.gradle/` to `.gitignore` and untracked cached Gradle files.
+  - Preserved internal compatibility names (`src/freefall/`, `protocol/freefall-protocol.v1.json`, `FREEFALL_WINDOWS_BIN`, `FREEFALL_MODELS_DIR`, `Freefall/<key>` Credential Manager namespace) and `LICENSE` attribution so nothing breaks.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

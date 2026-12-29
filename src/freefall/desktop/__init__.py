@@ -1,4 +1,4 @@
-"""Local loopback Windows desktop UI for Freefall Personal Assistant (ATLAS)."""
+"""Local loopback Windows desktop UI for ATLAS Personal Assistant."""
 
 from .app import create_app, run_server
 from .service import DesktopService

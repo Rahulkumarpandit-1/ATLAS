@@ -1,12 +1,12 @@
 """Backend orchestration service for the local ATLAS desktop UI.
 
-Wires together real Freefall modules with zero mockups:
+Wires together real ATLAS modules with zero mockups:
 - MemoryStore (short-term context + SQLite preferences & approved notes)
 - TaskExecution (8-state task lifecycle + cancellation + history)
 - TTS (off / Windows System.Speech / fake)
 - Windows Credential Manager (never returns secret values to the UI)
 - Deterministic Windows tools (list_windows, switch_window, list_directory)
-- Freefall dry-run brain execution for natural-language tasks
+- ATLAS dry-run brain execution for natural-language tasks
 """
 
 from __future__ import annotations
@@ -591,7 +591,7 @@ class DesktopService:
             self._emit_overlay("listening", "Interrupted — listening for your command…", force=True)
 
     def start_handsfree(self, loop: asyncio.AbstractEventLoop, on_state: Any = None) -> dict[str, Any]:
-        """Start continuous Skydive-style hands-free voice loop (explicit opt-in)."""
+        """Start continuous hands-free voice loop (explicit opt-in)."""
         if self.stt_spec == "off":
             raise RuntimeError("No STT key configured. Add GROQ_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY in Settings.")
         self.stop_speaking()  # barge-in
@@ -1614,7 +1614,7 @@ class DesktopService:
             err = redact(str(exc))
             task.mark_failed("brain_run", err)
             task.fail(err)
-            return f"Error running Freefall brain: {err}"
+            return f"Error running ATLAS brain: {err}"
 
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
@@ -1694,7 +1694,7 @@ class DesktopService:
             # Wait up to 8s for loopback brain port to accept connections.
             for _ in range(40):
                 if brain_proc.returncode is not None:
-                    raise RuntimeError("ephemeral Freefall brain exited before listening")
+                    raise RuntimeError("ephemeral ATLAS brain exited before listening")
                 try:
                     reader, writer = await asyncio.open_connection("127.0.0.1", port)
                     writer.close()
@@ -1703,7 +1703,7 @@ class DesktopService:
                 except OSError:
                     await asyncio.sleep(0.2)
             else:
-                raise RuntimeError("ephemeral Freefall brain timed out waiting to listen")
+                raise RuntimeError("ephemeral ATLAS brain timed out waiting to listen")
 
             client_proc = await asyncio.create_subprocess_exec(
                 *client_cmd,

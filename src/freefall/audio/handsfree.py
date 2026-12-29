@@ -1,9 +1,9 @@
-"""Skydive-style hands-free conversational voice loop reusing Freefall's EnergyVAD.
+"""Hands-free conversational voice loop for ATLAS reusing EnergyVAD.
 
 Flow (explicit opt-in; NEVER records unless started by user):
 1. User presses Ctrl+Alt+Space (or clicks Hands-Free / Mic) ONCE.
 2. Floating pill shows "Listening…" continuously while the stream is open.
-3. Freefall's own `EnergyVAD` detects speech start and automatic end-of-speech
+3. `EnergyVAD` detects speech start and automatic end-of-speech
    (~650 ms silence hangover, plus noise escape for fans/hum).
 4. Utterance is automatically transcribed and executed — NO second button press!
 5. Reply is shown in the pill (and spoken if TTS is enabled).
