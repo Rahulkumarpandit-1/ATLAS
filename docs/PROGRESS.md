@@ -355,6 +355,9 @@
   - Renamed `tests/test_skydive_upgrades.py` → `tests/test_atlas_upgrades.py`.
   - Added `.gradle/` and `clients/android/.gradle/` to `.gitignore` and untracked cached Gradle files.
   - Preserved internal compatibility names (`src/freefall/`, `protocol/freefall-protocol.v1.json`, `FREEFALL_WINDOWS_BIN`, `FREEFALL_MODELS_DIR`, `Freefall/<key>` Credential Manager namespace) and `LICENSE` attribution so nothing breaks.
+- Visual README upgrade (2026-12-29):
+  - Added 3 crisp dark-mode vector SVG visuals under `assets/atlas/` (`atlas-hero-banner.svg`, `atlas-voice-flow.svg`, `atlas-architecture.svg`; XML-validated) because `gemini-nano-banana-3` returned HTTP 503 capacity unavailable.
+  - Redesigned [README.md](../README.md) with hero banner, status badges, 2×2 feature grid, voice-flow diagram, architecture diagram, and concise quick-start tables.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

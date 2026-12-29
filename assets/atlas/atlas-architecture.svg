@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-label="ATLAS Modular System Architecture">
+  <rect width="1200" height="320" rx="18" fill="#0b0f17" stroke="#243044" stroke-width="1.2"/>
+  <text x="44" y="42" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="1.2" fill="#94a3b8">MODULAR ARCHITECTURE · LOCAL-FIRST &amp; LOOPBACK SECURED</text>
+
+  <!-- Row 1: Surfaces -->
+  <g transform="translate(44, 62)" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="352" height="66" rx="12" fill="#141c2b" stroke="#2b3b55"/>
+    <circle cx="24" cy="24" r="5" fill="#3fb950"/>
+    <text x="38" y="29" font-size="14" font-weight="700" fill="#f1f5f9">Windows 11 Desktop UI &amp; Tray</text>
+    <text x="38" y="49" font-size="12" fill="#94a3b8">127.0.0.1:8788 · X-Atlas-Token · /view Reader</text>
+
+    <rect x="380" y="0" width="352" height="66" rx="12" fill="#141c2b" stroke="#2b3b55"/>
+    <circle cx="404" cy="24" r="5" fill="#4f8cff"/>
+    <text x="418" y="29" font-size="14" font-weight="700" fill="#f1f5f9">Floating Pill &amp; Global Hotkey</text>
+    <text x="418" y="49" font-size="12" fill="#94a3b8">Ctrl+Alt+Space · Approve/Deny · Cancel Task</text>
+
+    <rect x="760" y="0" width="352" height="66" rx="12" fill="#141c2b" stroke="#2b3b55" stroke-dasharray="5 4"/>
+    <circle cx="784" cy="24" r="5" fill="#8b5cf6"/>
+    <text x="798" y="29" font-size="14" font-weight="700" fill="#f1f5f9">Android Companion (Scaffold)</text>
+    <text x="798" y="49" font-size="12" fill="#94a3b8">Opt-in LAN Bridge · 6-Digit Pairing Registry</text>
+  </g>
+
+  <!-- Row 2: Core Brain -->
+  <g transform="translate(44, 152)" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="1112" height="68" rx="12" fill="#111b2d" stroke="#3b5278"/>
+    <text x="24" y="27" font-size="12" font-weight="700" letter-spacing="1" fill="#60a5fa">ATLAS CORE ENGINE</text>
+    <g transform="translate(24, 38)" font-size="12.5" font-weight="600" fill="#e2e8f0">
+      <rect x="0" y="0" width="166" height="22" rx="6" fill="#1b2940"/><text x="14" y="15">Voice Loop &amp; VAD</text>
+      <rect x="178" y="0" width="176" height="22" rx="6" fill="#1b2940"/><text x="192" y="15">Context &amp; Intent</text>
+      <rect x="366" y="0" width="196" height="22" rx="6" fill="#1b2940"/><text x="380" y="15">Multi-Step AgentCore</text>
+      <rect x="574" y="0" width="176" height="22" rx="6" fill="#1b2940"/><text x="588" y="15">8-State Task Engine</text>
+      <rect x="762" y="0" width="150" height="22" rx="6" fill="#1b2940"/><text x="776" y="15">SQLite Memory</text>
+      <rect x="924" y="0" width="140" height="22" rx="6" fill="#1b2940"/><text x="938" y="15">Safety Gate</text>
+    </g>
+  </g>
+
+  <!-- Row 3: Adapters -->
+  <g transform="translate(44, 240)" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+    <rect x="0" y="0" width="262" height="56" rx="12" fill="#131924" stroke="#263246"/>
+    <text x="20" y="25" font-size="13" font-weight="700" fill="#f1f5f9">Native Rust Client</text>
+    <text x="20" y="43" font-size="11.5" fill="#94a3b8">WGC Capture · UIA · Blackout</text>
+
+    <rect x="283" y="0" width="262" height="56" rx="12" fill="#131924" stroke="#263246"/>
+    <text x="303" y="25" font-size="13" font-weight="700" fill="#f1f5f9">Browser &amp; Research</text>
+    <text x="303" y="43" font-size="11.5" fill="#94a3b8">Chrome CDP · News RSS · Wiki</text>
+
+    <rect x="566" y="0" width="262" height="56" rx="12" fill="#131924" stroke="#263246"/>
+    <text x="586" y="25" font-size="13" font-weight="700" fill="#f1f5f9">AI &amp; Speech Models</text>
+    <text x="586" y="43" font-size="11.5" fill="#94a3b8">Groq · Gemini · Local whisper:small</text>
+
+    <rect x="849" y="0" width="263" height="56" rx="12" fill="#131924" stroke="#263246"/>
+    <text x="869" y="25" font-size="13" font-weight="700" fill="#f1f5f9">Credential Vault</text>
+    <text x="869" y="43" font-size="11.5" fill="#94a3b8">Windows Credential Manager</text>
+  </g>
+</svg>

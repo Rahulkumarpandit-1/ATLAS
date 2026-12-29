@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-label="ATLAS Hands-Free Pill States and Execution Loop">
+  <defs>
+    <linearGradient id="cardBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#141a26"/>
+      <stop offset="100%" stop-color="#0e131d"/>
+    </linearGradient>
+    <linearGradient id="lineGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3fb950"/>
+      <stop offset="35%" stop-color="#4f8cff"/>
+      <stop offset="70%" stop-color="#d29922"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="300" rx="18" fill="#0b0f17" stroke="#243044" stroke-width="1.2"/>
+  <text x="44" y="42" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="16" font-weight="700" letter-spacing="1.2" fill="#94a3b8">FLOATING PILL &amp; HANDS-FREE VOICE FLOW</text>
+
+  <!-- Floating pill state showcase row -->
+  <g transform="translate(44, 62)" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+    <!-- Pill 1 -->
+    <rect x="0" y="0" width="256" height="54" rx="14" fill="#171a21" stroke="#2d3340"/>
+    <circle cx="22" cy="27" r="5.5" fill="#3fb950"/>
+    <text x="38" y="25" font-size="13" font-weight="700" fill="#e6e9ef">Listening…</text>
+    <text x="38" y="41" font-size="11.5" fill="#94a3b8">Auto-endpoints on pause</text>
+
+    <!-- Pill 2 -->
+    <rect x="284" y="0" width="256" height="54" rx="14" fill="#171a21" stroke="#2d3340"/>
+    <circle cx="306" cy="27" r="5.5" fill="#4f8cff"/>
+    <text x="322" y="25" font-size="13" font-weight="700" fill="#e6e9ef">Hearing you…</text>
+    <text x="322" y="41" font-size="11.5" fill="#94a3b8">"ATLAS, open Chrome"</text>
+
+    <!-- Pill 3 -->
+    <rect x="568" y="0" width="256" height="54" rx="14" fill="#171a21" stroke="#2d3340"/>
+    <circle cx="590" cy="27" r="5.5" fill="#d29922"/>
+    <text x="606" y="25" font-size="13" font-weight="700" fill="#e6e9ef">Thinking…</text>
+    <text x="606" y="41" font-size="11.5" fill="#94a3b8">Say "ATLAS" to interrupt</text>
+
+    <!-- Pill 4 -->
+    <rect x="852" y="0" width="260" height="54" rx="14" fill="#171a21" stroke="#2d3340"/>
+    <circle cx="874" cy="27" r="5.5" fill="#d29922"/>
+    <text x="890" y="24" font-size="13" font-weight="700" fill="#e6e9ef">Approve / Deny</text>
+    <rect x="890" y="30" width="60" height="16" rx="4" fill="#2ea043"/>
+    <text x="901" y="41.5" font-size="10" font-weight="700" fill="#ffffff">Approve</text>
+    <rect x="956" y="30" width="48" height="16" rx="4" fill="#c93c37"/>
+    <text x="968" y="41.5" font-size="10" font-weight="700" fill="#ffffff">Deny</text>
+    <text x="1012" y="41.5" font-size="10.5" fill="#94a3b8">or by voice</text>
+  </g>
+
+  <!-- Connector line -->
+  <line x1="90" y1="205" x2="1110" y2="205" stroke="url(#lineGrad)" stroke-width="2.5" stroke-opacity="0.55"/>
+
+  <!-- 5-step execution cards -->
+  <g transform="translate(44, 148)" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif">
+    <!-- Step 1 -->
+    <rect x="0" y="0" width="204" height="114" rx="14" fill="url(#cardBg)" stroke="#253248"/>
+    <text x="18" y="28" font-size="11" font-weight="700" fill="#3fb950">01 · LISTEN</text>
+    <text x="18" y="54" font-size="16" font-weight="700" fill="#f1f5f9">Voice &amp; VAD</text>
+    <text x="18" y="76" font-size="12" fill="#94a3b8">Groq Whisper → Gemini</text>
+    <text x="18" y="94" font-size="12" fill="#94a3b8">→ Offline whisper:small</text>
+
+    <!-- Step 2 -->
+    <rect x="227" y="0" width="204" height="114" rx="14" fill="url(#cardBg)" stroke="#253248"/>
+    <text x="245" y="28" font-size="11" font-weight="700" fill="#4f8cff">02 · OBSERVE</text>
+    <text x="245" y="54" font-size="16" font-weight="700" fill="#f1f5f9">Context Engine</text>
+    <text x="245" y="76" font-size="12" fill="#94a3b8">Active app, tab, media,</text>
+    <text x="245" y="94" font-size="12" fill="#94a3b8">&lt;1 ms intent resolution</text>
+
+    <!-- Step 3 -->
+    <rect x="454" y="0" width="204" height="114" rx="14" fill="url(#cardBg)" stroke="#253248"/>
+    <text x="472" y="28" font-size="11" font-weight="700" fill="#8b5cf6">03 · PLAN</text>
+    <text x="472" y="54" font-size="16" font-weight="700" fill="#f1f5f9">Agent Core</text>
+    <text x="472" y="76" font-size="12" fill="#94a3b8">Zero-LLM fast paths or</text>
+    <text x="472" y="94" font-size="12" fill="#94a3b8">Groq / Gemini fallback</text>
+
+    <!-- Step 4 -->
+    <rect x="681" y="0" width="204" height="114" rx="14" fill="url(#cardBg)" stroke="#253248"/>
+    <text x="699" y="28" font-size="11" font-weight="700" fill="#d29922">04 · ACT</text>
+    <text x="699" y="54" font-size="16" font-weight="700" fill="#f1f5f9">Safe Control</text>
+    <text x="699" y="76" font-size="12" fill="#94a3b8">UIA-first, CDP, Win32</text>
+    <text x="699" y="94" font-size="12" fill="#94a3b8">with approval gates</text>
+
+    <!-- Step 5 -->
+    <rect x="908" y="0" width="204" height="114" rx="14" fill="url(#cardBg)" stroke="#253248"/>
+    <text x="926" y="28" font-size="11" font-weight="700" fill="#3fb950">05 · VERIFY</text>
+    <text x="926" y="54" font-size="16" font-weight="700" fill="#f1f5f9">Proof &amp; Reply</text>
+    <text x="926" y="76" font-size="12" fill="#94a3b8">Screen-change check &amp;</text>
+    <text x="926" y="94" font-size="12" fill="#94a3b8">Full View Reader (/view)</text>
+  </g>
+</svg>
