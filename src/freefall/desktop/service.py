@@ -327,12 +327,19 @@ class DesktopService:
             groq_model=DEFAULT_GROQ_MODEL,
             request_approval=self._wait_for_approval,
             on_control_required=self._notify_control_required,
+            on_progress=lambda msg: self._emit_overlay("thinking", msg, force=True),
             context_engine=self.context,
         )
         self._last_overlay_status: dict[str, Any] = {"visible": False, "state": "idle", "text": ""}
         self._last_full_view: dict[str, Any] | None = None
-        # Pre-warm Start Apps cache so "open whatsapp" responds in milliseconds (not 4.8 s).
+        # Pre-warm Start Apps cache so "open whatsapp" responds in milliseconds (not 4.8 s),
+        # and warm the resident UIA worker so interactive screen control is instant.
         windows_ops.warm_app_catalog()
+        if sys.platform == "win32":
+            import threading
+            from . import uia_fast
+
+            threading.Thread(target=uia_fast.warm_uia_worker, name="atlas-uia-warm", daemon=True).start()
 
         self.tts_spec: str = tts_spec if tts_spec is not None else ("windows" if sys.platform == "win32" else "off")
         self.tts_enabled: bool = False
@@ -389,7 +396,7 @@ class DesktopService:
         self._recorder.start()
         return {"listening": True, "stt": self.stt_spec}
 
-    def _stt_candidates(self) -> list[str]:
+    def _stt_candidates(self, *, cloud_only: bool = False) -> list[str]:
         if self.stt_spec.startswith("fake:"):
             return [self.stt_spec]
         ordered: list[str] = [self.stt_spec]
@@ -398,47 +405,67 @@ class DesktopService:
                 if m not in ordered:
                     ordered.append(m)
         if os.environ.get("GEMINI_API_KEY") or self._vault_has("GEMINI_API_KEY"):
-            for gm in ("gemini:gemini-3.1-flash-lite", "gemini:gemini-flash-lite-latest", "gemini:gemini-3-flash-preview"):
+            # Put gemini-3-flash-preview ahead of gemini-flash-lite-latest (measured 2.16s vs >8s timeout).
+            for gm in ("gemini:gemini-3-flash-preview", "gemini:gemini-3.1-flash-lite", "gemini:gemini-flash-lite-latest"):
                 if gm not in ordered:
                     ordered.append(gm)
         if os.environ.get("OPENAI_API_KEY") or self._vault_has("OPENAI_API_KEY"):
             if "openai:gpt-4o-mini-transcribe" not in ordered:
                 ordered.append("openai:gpt-4o-mini-transcribe")
-        try:
-            from ..audio import local_speech
+        if not cloud_only:
+            try:
+                from ..audio import local_speech
 
-            local_spec = local_speech.downloaded()
-            if local_spec and local_spec not in ordered:
-                ordered.append(local_spec)
-        except Exception:
-            pass
+                local_spec = local_speech.downloaded()
+                if local_spec and local_spec not in ordered:
+                    ordered.append(local_spec)
+            except Exception:
+                pass
         now = time.monotonic()
         active = [s for s in ordered if self._stt_cooldowns.get(s, 0.0) <= now]
-        return active or ordered[-1:]
+        if active:
+            return active
+        cloud = [s for s in ordered if not s.startswith(("whisper:", "parakeet:", "canary:"))]
+        return cloud[:1] if (cloud_only and cloud) else ordered[-1:]
 
     def set_shutdown_callback(self, cb: Any) -> None:
         self._shutdown_cb = cb
 
-    async def _transcribe_with_fallback(self, pcm: bytes, rate: int, *, prompt: str | None = None) -> tuple[str, str, float]:
+    async def _transcribe_with_fallback(
+        self,
+        pcm: bytes,
+        rate: int,
+        *,
+        prompt: str | None = None,
+        cloud_only: bool = False,
+        per_provider_timeout_s: float | None = None,
+    ) -> tuple[str, str, float]:
         self.hydrate_vault_keys()
         self.cfg.stt_language = "" if self.stt_language == "auto" else self.stt_language
         last_exc: Exception | None = None
-        for spec in self._stt_candidates():
+        for spec in self._stt_candidates(cloud_only=cloud_only):
             stt = make_stt(spec, self.cfg)
             if hasattr(stt, "prompt") and getattr(stt, "vendor", "") in ("groq", "openai"):
                 stt.prompt = prompt if prompt is not None else STT_VOCAB_PROMPT
             t0 = time.perf_counter()
             try:
-                raw_text = await stt.transcribe(pcm, rate)
+                coro = stt.transcribe(pcm, rate)
+                raw_text = (
+                    await asyncio.wait_for(coro, timeout=per_provider_timeout_s)
+                    if per_provider_timeout_s is not None
+                    else await coro
+                )
                 ms = round((time.perf_counter() - t0) * 1000, 1)
                 self.last_stt_used = spec
                 return raw_text, spec, ms
             except Exception as exc:
                 msg = str(exc)
-                if "429" in msg or "503" in msg:
+                if isinstance(exc, asyncio.TimeoutError) or "429" in msg or "503" in msg:
                     cooldown = 300.0
                     low = msg.lower()
-                    if "requests per day" in low or "rpd" in low:
+                    if isinstance(exc, asyncio.TimeoutError):
+                        cooldown = 45.0
+                    elif "requests per day" in low or "rpd" in low:
                         cooldown = 1800.0
                     elif m := re.search(r"try again in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", msg, re.I):
                         if any(m.groups()):
@@ -549,7 +576,17 @@ class DesktopService:
         pending = self._pending_approval
         prompt = _APPROVAL_STT_PROMPT if pending is not None else _INTERRUPT_STT_PROMPT
         try:
-            raw_text, _spec, _ms = await self._transcribe_with_fallback(pcm, rate, prompt=prompt)
+            # Strict cloud-only fast path for barge-in/approval: NEVER stall 24s loading CPU whisper:small!
+            raw_text, _spec, _ms = await asyncio.wait_for(
+                self._transcribe_with_fallback(
+                    pcm,
+                    rate,
+                    prompt=prompt,
+                    cloud_only=True,
+                    per_provider_timeout_s=3.5,
+                ),
+                timeout=4.5,
+            )
         except Exception as exc:
             if pending is not None and self._pending_approval is pending:
                 self._emit_overlay("approval", f"Voice check failed ({str(exc)[:60]}) — click Approve/Deny")
@@ -1743,6 +1780,10 @@ class DesktopService:
     def close(self) -> None:
         self.stop_handsfree()
         self._recorder.cancel()
+        if sys.platform == "win32":
+            from . import uia_fast
+
+            uia_fast.shutdown_uia_worker()
         if isinstance(self._tts, WindowsSystemSpeechTTS):
             self._tts.close()
         self.pairing.close()

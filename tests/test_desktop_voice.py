@@ -270,3 +270,25 @@ def test_voice_atlas_interrupts_thinking_uses_interrupt_prompt_and_replaces_turn
             svc.close()
 
     asyncio.run(scenario())
+
+
+def test_stt_cloud_only_skips_local_and_orders_flash_preview(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "dummy-groq")
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gem")
+    monkeypatch.setattr("freefall.audio.local_speech.downloaded", lambda: "whisper:small")
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="groq:whisper-large-v3-turbo",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    try:
+        full_cands = svc._stt_candidates(cloud_only=False)
+        fast_cands = svc._stt_candidates(cloud_only=True)
+        assert "whisper:small" in full_cands
+        assert "whisper:small" not in fast_cands
+        # gemini-3-flash-preview precedes gemini-flash-lite-latest (faster, no >8s timeout).
+        assert fast_cands.index("gemini:gemini-3-flash-preview") < fast_cands.index("gemini:gemini-flash-lite-latest")
+    finally:
+        svc.close()
