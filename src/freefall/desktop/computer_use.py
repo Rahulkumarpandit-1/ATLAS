@@ -118,6 +118,79 @@ def is_sensitive_title(title: str) -> bool:
     return bool(_SENSITIVE_WINDOW_RE.search(title or ""))
 
 
+def _get_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    """Return Win32 screen rect (left, top, right, bottom) for a visible non-minimized window."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if user32.IsIconic(hwnd):
+            return None
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        if rect.right <= rect.left or rect.bottom <= rect.top:
+            return None
+        return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+    except Exception:
+        return None
+
+
+def visible_sensitive_rects() -> list[tuple[str, tuple[int, int, int, int]]]:
+    """Return `(title, (left, top, right, bottom))` for visible background/foreground password managers."""
+    if sys.platform != "win32":
+        return []
+    out: list[tuple[str, tuple[int, int, int, int]]] = []
+    try:
+        from ..tools import windows_ops
+
+        for w in windows_ops.list_windows():
+            if is_sensitive_title(w.title):
+                rect = _get_window_rect(w.hwnd)
+                if rect is not None:
+                    out.append((w.title, rect))
+    except Exception:
+        return []
+    return out
+
+
+def mask_sensitive_regions(
+    img: Any,
+    display: DisplayGeometry,
+    rects: list[tuple[str, tuple[int, int, int, int]]],
+) -> tuple[Any, list[str]]:
+    """Paint solid black over every sensitive window rect overlapping `display`."""
+    if not rects or display.width_pt <= 0 or display.height_pt <= 0:
+        return img, []
+    from PIL import ImageDraw
+
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    sx = img.width / float(display.width_pt)
+    sy = img.height / float(display.height_pt)
+    draw = ImageDraw.Draw(img)
+    masked: list[str] = []
+    for title, (left, top, right, bottom) in rects:
+        x0 = max(0, min(img.width, int(round((left - display.x) * sx))))
+        y0 = max(0, min(img.height, int(round((top - display.y) * sy))))
+        x1 = max(0, min(img.width, int(round((right - display.x) * sx))))
+        y1 = max(0, min(img.height, int(round((bottom - display.y) * sy))))
+        if x1 > x0 and y1 > y0:
+            draw.rectangle((x0, y0, x1, y1), fill=(0, 0, 0))
+            masked.append(title)
+    return img, masked
+
+
+def grab_safe_screen(display: DisplayGeometry, max_edge: int) -> tuple[Any, list[str]]:
+    """Capture `display` via `mss` and blackout any visible background password-manager windows."""
+    backend = make_backend("mss")
+    img = backend.grab(display, max_edge)
+    return mask_sensitive_regions(img, display, visible_sensitive_rects())
+
+
 def save_screenshot(*, output_dir: Path | None = None, open_after: bool = False) -> dict[str, Any]:
     """Capture a full-resolution PNG screenshot of the primary display and verify it saved.
 
@@ -137,8 +210,7 @@ def save_screenshot(*, output_dir: Path | None = None, open_after: bool = False)
     d = displays[0]
     max_edge = int(max(d.width_pt, d.height_pt, 1920))
     t0 = time.perf_counter()
-    backend = make_backend("mss")
-    img = backend.grab(d, max_edge)
+    img, masked_titles = grab_safe_screen(d, max_edge)
     if img.mode != "RGB":
         img = img.convert("RGB")
     target_dir = output_dir if output_dir is not None else (Path.home() / "Pictures" / "Screenshots")
@@ -168,6 +240,7 @@ def save_screenshot(*, output_dir: Path | None = None, open_after: bool = False)
         "size_kb": size_kb,
         "capture_ms": ms,
         "opened": bool(open_after),
+        "masked_windows": masked_titles,
     }
 
 
@@ -238,8 +311,7 @@ async def ground_target_gemini(
         return {"ok": False, "found": False, "error": "no display detected"}
     display = displays[0]
     t0 = time.perf_counter()
-    backend = make_backend("mss")
-    img = await asyncio.to_thread(backend.grab, display, 1280)
+    img, _masked = await asyncio.to_thread(grab_safe_screen, display, 1280)
     jpeg = await asyncio.to_thread(encode_jpeg, img, 70)
     cap_ms = (time.perf_counter() - t0) * 1000
     b64 = base64.b64encode(jpeg).decode("ascii")
@@ -455,8 +527,7 @@ async def act_on_screen_gemini(
         return {"ok": False, "found": False, "error": "no display detected"}
     display = displays[0]
     t0 = time.perf_counter()
-    backend = make_backend("mss")
-    img = await asyncio.to_thread(backend.grab, display, 1280)
+    img, _masked = await asyncio.to_thread(grab_safe_screen, display, 1280)
     jpeg = await asyncio.to_thread(encode_jpeg, img, 72)
     cap_ms = (time.perf_counter() - t0) * 1000
     b64 = base64.b64encode(jpeg).decode("ascii")
@@ -473,6 +544,7 @@ async def act_on_screen_gemini(
         "Match by MEANING, not literal words! Examples:\n"
         "- 'turn off discord mic' / 'mute myself' -> click the Mute / microphone icon in the voice panel\n"
         "- 'leave voice call' -> click the Disconnect / phone-with-X icon\n"
+        "- 'switch to tab where song is playing' -> click the browser tab showing a speaker/audio icon or music site title\n"
         "- 'start recording' -> click Record button\n"
         "If the desired control is clearly listed in the UIA controls, set element_id to its integer id.\n"
         "Otherwise set element_id to null and return accurate normalized x,y (0-1000).\n"

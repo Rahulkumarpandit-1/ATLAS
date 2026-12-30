@@ -160,8 +160,7 @@ async def describe_screen_gemini(question: str, api_key: str, *, model: str = DE
     displays = await asyncio.to_thread(list_displays)
     if not displays:
         return {"ok": False, "error": "no display detected"}
-    backend = make_backend("mss")
-    img = await asyncio.to_thread(backend.grab, displays[0], 1024)
+    img, _masked = await asyncio.to_thread(computer_use.grab_safe_screen, displays[0], 1024)
     jpeg = await asyncio.to_thread(encode_jpeg, img, 65)
     cap_ms = (time.perf_counter() - t0) * 1000
     b64 = base64.b64encode(jpeg).decode("ascii")
@@ -341,6 +340,7 @@ class AgentCore:
         on_progress: Callable[[str], None] | None = None,
         groq_chat_fn: Callable[[list[dict[str, Any]], list[dict[str, Any]]], Awaitable[dict[str, Any]]] | None = None,
         context_engine: Any = None,
+        cooldown_store: Any = None,
     ) -> None:
         self.memory = memory
         self.cfg = config
@@ -352,6 +352,7 @@ class AgentCore:
         self._on_progress = on_progress
         self._groq_chat_fn = groq_chat_fn
         self._context_engine = context_engine
+        self._cooldown_store = cooldown_store
         self._model_cooldowns: dict[str, float] = {}
         self.last_model_used: str = groq_model
         self.last_research: dict[str, Any] | None = None
@@ -387,13 +388,25 @@ class AgentCore:
             return max(15.0, min(3600.0, h * 3600 + mins * 60 + s))
         return RATE_LIMIT_COOLDOWN_S
 
+    def _is_model_cooling(self, key: str, now: float) -> bool:
+        if self._model_cooldowns.get(key, 0.0) > now:
+            return True
+        if self._cooldown_store is not None and self._cooldown_store.is_cooling(f"chat:{key}"):
+            return True
+        return False
+
+    def _set_model_cooldown(self, key: str, seconds: float) -> None:
+        self._model_cooldowns[key] = time.monotonic() + seconds
+        if self._cooldown_store is not None:
+            self._cooldown_store.set(f"chat:{key}", seconds)
+
     def _groq_candidates(self) -> list[str]:
         ordered: list[str] = []
         for m in (self.groq_model, *FALLBACK_GROQ_MODELS):
             if m and m not in ordered:
                 ordered.append(m)
         now = time.monotonic()
-        active = [m for m in ordered if self._model_cooldowns.get(m, 0.0) <= now]
+        active = [m for m in ordered if not self._is_model_cooling(m, now)]
         return active
 
     async def _call_groq(
@@ -425,7 +438,7 @@ class AgentCore:
                     timeout=httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=10.0),
                 )
                 if resp.status_code in (429, 503):
-                    self._model_cooldowns[model] = time.monotonic() + self._cooldown_seconds(resp)
+                    self._set_model_cooldown(model, self._cooldown_seconds(resp))
                     last_err = f"Groq HTTP {resp.status_code} ({model}): {_safe_error_text(resp.content, 160)}"
                     continue
                 if resp.status_code >= 400:
@@ -443,7 +456,7 @@ class AgentCore:
             gem_models = [self.vision_model, "gemini-3-flash-preview", "gemini-flash-lite-latest"]
             seen_g: list[str] = []
             for gm in gem_models:
-                if gm not in seen_g and self._model_cooldowns.get(f"gemini:{gm}", 0.0) <= now:
+                if gm not in seen_g and not self._is_model_cooling(f"gemini:{gm}", now):
                     seen_g.append(gm)
             for gm in seen_g or [self.vision_model]:
                 try:
@@ -462,11 +475,11 @@ class AgentCore:
                         timeout=httpx.Timeout(connect=5.0, read=8.0, write=6.0, pool=5.0),
                     )
                 except httpx.HTTPError as exc:
-                    self._model_cooldowns[f"gemini:{gm}"] = time.monotonic() + 45.0
+                    self._set_model_cooldown(f"gemini:{gm}", 45.0)
                     last_err = f"Gemini timeout ({gm}): {type(exc).__name__}"
                     continue
                 if resp.status_code in (429, 503):
-                    self._model_cooldowns[f"gemini:{gm}"] = time.monotonic() + min(90.0, self._cooldown_seconds(resp))
+                    self._set_model_cooldown(f"gemini:{gm}", min(90.0, self._cooldown_seconds(resp)))
                     last_err = f"Gemini HTTP {resp.status_code} ({gm}): {_safe_error_text(resp.content, 160)}"
                     continue
                 if resp.status_code < 400:

@@ -600,6 +600,35 @@
     $("chatList").innerHTML = `<div class="empty-hint"><p>Conversation cleared.</p></div>`;
   });
 
+  async function refreshCdpStatus() {
+    const hint = $("cdpHint");
+    if (!hint) return;
+    try {
+      const res = await api("/api/browser/cdp");
+      hint.textContent = res.available
+        ? `Connected on 127.0.0.1:${res.port} (${(res.tabs || []).length} tab(s) ready for DOM control).`
+        : `Not connected on 127.0.0.1:${res.port} — click Launch CDP Chrome for exact DOM reading & tab control.`;
+    } catch {
+      hint.textContent = "CDP status unavailable.";
+    }
+  }
+  if ($("checkCdpBtn")) $("checkCdpBtn").addEventListener("click", refreshCdpStatus);
+  if ($("launchCdpBtn")) {
+    $("launchCdpBtn").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/browser/cdp/launch", { method: "POST" });
+        if (res.ok) {
+          $("cdpHint").textContent = `Launched CDP Chrome on 127.0.0.1:${res.port}. Refreshing…`;
+          setTimeout(refreshCdpStatus, 2200);
+        } else {
+          showError(res.error || "Could not launch CDP Chrome.");
+        }
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+  }
+
   // Boot
-  Promise.all([loadStatus(), loadMessages(), loadTasks()]);
+  Promise.all([loadStatus(), loadMessages(), loadTasks(), refreshCdpStatus()]);
 })();

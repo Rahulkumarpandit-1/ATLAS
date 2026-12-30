@@ -186,3 +186,122 @@ def test_live_windows_exe_resolution_and_uia_text_read():
         assert any(bool(w.exe_name) for w in wins)
         res = uia_fast.read_window_text(wins[0].hwnd, max_chars=500)
         assert "ok" in res and res.get("untrusted_data") is True
+
+
+def test_background_password_manager_pixels_are_masked_black():
+    from PIL import Image
+
+    from freefall.types import DisplayGeometry
+
+    disp = DisplayGeometry(display_id=1, x=0.0, y=0.0, width_pt=1000.0, height_pt=500.0, scale=1.0, is_main=True)
+    img = Image.new("RGB", (1000, 500), color=(200, 120, 40))
+    masked_img, masked_titles = computer_use.mask_sensitive_regions(
+        img,
+        disp,
+        [("Bitwarden", (100, 50, 300, 250))],
+    )
+    assert masked_titles == ["Bitwarden"]
+    assert masked_img.getpixel((200, 150)) == (0, 0, 0)
+    assert masked_img.getpixel((700, 400)) == (200, 120, 40)
+
+
+def test_cooldown_store_persists_across_restarts_and_prunes_expired(tmp_path):
+    from freefall.desktop.cooldowns import CooldownStore
+
+    path = tmp_path / "provider_cooldowns.json"
+    s1 = CooldownStore(path)
+    s1.set("stt:groq:whisper-large-v3-turbo", 600.0)
+    s1.set("chat:old", 0.01)
+
+    s2 = CooldownStore(path)
+    assert s2.is_cooling("stt:groq:whisper-large-v3-turbo") is True
+    assert s2.remaining("stt:groq:whisper-large-v3-turbo") > 500.0
+    assert s2.is_cooling("chat:old", now=9999999999.0) is False
+
+
+def test_cdp_status_and_launch_endpoints_require_auth(tmp_path, monkeypatch):
+    from starlette.testclient import TestClient
+
+    from freefall.desktop import DesktopService, cdp, create_app
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="off",
+        tts_spec="off",
+        use_credentials_vault=False,
+    )
+    monkeypatch.setattr(cdp, "list_tabs", lambda port=9222, timeout_s=0.8: [])
+    monkeypatch.setattr(cdp, "launch_chrome_cdp", lambda url="": {"ok": True, "port": 9222, "url": url})
+    app = create_app(svc, api_token="cdp-tok")
+    client = TestClient(app, base_url="http://127.0.0.1:8788")
+    try:
+        assert client.get("/api/browser/cdp").status_code == 401
+        assert client.post("/api/browser/cdp/launch").status_code == 401
+        st = client.get("/api/browser/cdp", headers={"X-Atlas-Token": "cdp-tok"}).json()
+        assert st["available"] is False and st["port"] == 9222
+        launch = client.post("/api/browser/cdp/launch", headers={"X-Atlas-Token": "cdp-tok"}).json()
+        assert launch["ok"] is True
+    finally:
+        svc.close()
+
+
+def test_switch_to_playing_song_tab_routes_to_direct_vision_not_switch_window(tmp_path, monkeypatch):
+    from freefall.desktop.service import DesktopService
+
+    win_switch_called = []
+    clicks = []
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gem")
+    monkeypatch.setattr(windows_ops, "switch_window", lambda *a, **kw: win_switch_called.append((a, kw)))
+    monkeypatch.setattr(
+        uia_fast,
+        "dump_ui_elements",
+        lambda hwnd=0, max_elements=75, timeout_s=4.5: {
+            "ok": True,
+            "window_title": "FloyyMenor - Google Search - Google Chrome",
+            "elements": [
+                {"id": 1, "control": "TabItem", "label": "(3) FloyyMenor, Cris MJ - Gata Only", "x": 140.0, "y": 20.0, "toggle": "", "selected": False}
+            ],
+        },
+    )
+
+    async def fake_act(goal, api_key, *, elements_text="", model=""):
+        assert "song is playing" in goal.casefold()
+        return {
+            "ok": True,
+            "found": True,
+            "element_id": 1,
+            "action": "click",
+            "x": 140.0,
+            "y": 20.0,
+            "label": "(3) FloyyMenor, Cris MJ - Gata Only",
+            "confidence": 0.96,
+            "risky": False,
+            "vision_ms": 380.0,
+        }
+
+    monkeypatch.setattr(computer_use, "act_on_screen_gemini", fake_act)
+    monkeypatch.setattr(uia_fast, "element_state_at", lambda x, y, timeout_s=2.0: {"ok": True, "found": False})
+    monkeypatch.setattr(computer_use, "capture_region_gray", lambda x, y, radius=90: object())
+    monkeypatch.setattr(computer_use, "click_at", lambda x, y, **kw: (clicks.append((x, y)) or {"ok": True}))
+    monkeypatch.setattr(computer_use, "verify_region_changed", lambda before, x, y, **kw: (True, 22.0))
+
+    chrome_win = WindowEntry(hwnd=10, pid=1, title="FloyyMenor - Google Search - Google Chrome", exe_name="chrome.exe")
+    eng = ContextEngine(list_windows_fn=lambda: [chrome_win], foreground_hwnd_fn=lambda: 10)
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="off",
+        tts_spec="off",
+        use_credentials_vault=False,
+        context_engine=eng,
+    )
+    svc.allow_desktop_control = True
+    try:
+        res = asyncio.run(svc.submit_command("switch to tab in which song is playing"))
+        assert res["task"]["state"] == "COMPLETED"
+        assert win_switch_called == []
+        assert clicks == [(140.0, 20.0)]
+        assert "Gata Only" in res["reply"]
+    finally:
+        svc.close()

@@ -391,6 +391,12 @@
 - Phase E — `service.py` pattern modularization & GitHub push (2026-12-30):
   - Pushed Universal Computer Intelligence upgrades (`a3e5429`, `SECRET_HITS=0`, 21 files).
   - Extracted voice/approval/fast-path regexes, STT prompts, `KNOWN_TARGET_APPS`, and `parse_voice_approval()` from `src/freefall/desktop/service.py` into `src/freefall/desktop/patterns.py` (`-122` lines in `service.py`, full re-exports for zero breakage).
+- Background blackout masking, persistent cooldowns, 1-click CDP UI & descriptive tab-switch fix (2026-12-30):
+  - `src/freefall/desktop/computer_use.py` + `agent.py`: added `visible_sensitive_rects()`, `mask_sensitive_regions()`, and `grab_safe_screen()` to paint solid black over any visible background password-manager / Windows Security window in screenshots & cloud Vision captures (foreground still fails closed).
+  - `src/freefall/desktop/cooldowns.py` + `service.py` + `agent.py`: added persistent wall-clock `CooldownStore` (`provider_cooldowns.json`, never secrets) so restarts skip exhausted daily `429` models in `0 ms`.
+  - `src/freefall/desktop/app.py` + `static/index.html` + `static/app.js`: added auth-protected `GET /api/browser/cdp`, `POST /api/browser/cdp/launch`, and **Browser DOM (Chrome CDP)** card in Settings.
+  - `src/freefall/desktop/patterns.py` + `service.py` + `computer_use.py`: fixed screenshot bug where `"switch to tab in which song is playing"` was hijacked by `SWITCH_RE` → `windows_ops.switch_window()` instead of seeing Chrome's tab bar (`🔊` icon); added `DESCRIPTIVE_SWITCH_RE` guard, `LookupError` fall-through, and direct 1-call `act_on_screen` routing for `"switch to (the) tab ..."`.
+  - Added 4 regression tests in `tests/test_universal_eval.py`.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

@@ -285,6 +285,24 @@ def create_app(
         ok = svc.pairing.revoke_device(device_id)
         return JSONResponse({"revoked": ok}, status_code=200 if ok else 404)
 
+    async def api_cdp_status(_request: Request) -> JSONResponse:
+        from . import cdp
+
+        tabs = await asyncio.to_thread(cdp.list_tabs)
+        return JSONResponse(
+            {
+                "available": bool(tabs),
+                "port": cdp.CDP_PORT,
+                "tabs": [{"title": t.title, "url": t.url} for t in tabs[:10]],
+            }
+        )
+
+    async def api_cdp_launch(_request: Request) -> JSONResponse:
+        from . import cdp
+
+        res = await asyncio.to_thread(cdp.launch_chrome_cdp, url="https://www.google.com/")
+        return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
     routes = [
         Route("/", index, methods=["GET"]),
         Route("/view", view_page, methods=["GET"]),
@@ -323,6 +341,8 @@ def create_app(
         Route("/api/pairing/requests/{request_id}/approve", api_pairing_approve, methods=["POST"]),
         Route("/api/pairing/requests/{request_id}/reject", api_pairing_reject, methods=["POST"]),
         Route("/api/pairing/devices/{device_id}", api_pairing_revoke, methods=["DELETE"]),
+        Route("/api/browser/cdp", api_cdp_status, methods=["GET"]),
+        Route("/api/browser/cdp/launch", api_cdp_launch, methods=["POST"]),
     ]
 
     app = Starlette(routes=routes, lifespan=lifespan)

@@ -121,6 +121,11 @@ OTHER_WINDOW_RE = re.compile(
     re.I,
 )
 SWITCH_RE = re.compile(r"^(?:switch|focus|go|return)\s+(?:(?:back|over)\s+)?(?:to\s+)?(.+?)[.!?]*$", re.I)
+# Phrases that describe an in-app tab/section/state rather than a top-level window name.
+DESCRIPTIVE_SWITCH_RE = re.compile(
+    r"\b(?:tab|tabs|which|where|that|with|playing|audio|sound|speaker|mode|theme|channel|section|page|panel|sidebar|profile|account)\b",
+    re.I,
+)
 SEARCH_CURRENT_TAB_RE = re.compile(
     r"^(?:now\s+)?(?:search|play|find)\s+(?:the\s+|this\s+|for\s+)?(?:song\s+|video\s+)?(?:on|in)\s+(?:this\s+|the\s+)?(?:current\s+|active\s+|same\s+)?(?:tab|page|youtube)[,:]?\s+(.+?)[.!?]*$"
     r"|^(?:now\s+)?(?:search|play|find)\s+(.+?)\s+(?:on|in)\s+(?:this\s+|the\s+)?(?:current\s+|active\s+|same\s+)?tab[.!?]*$",
@@ -135,6 +140,7 @@ CLOSE_WIN_RE = re.compile(
 DIRECT_SCREEN_ACTION_RE = re.compile(
     r"^(?:(?:please|can\s+you|could\s+you)\s+)?"
     r"(?:(?:turn\s+(?:off|on)|toggle|mute|unmute|deafen|undeafen|disconnect|leave)\s+.*\b(?:mic|microphone|deafen|camera|webcam|voice\s+channel|call|discord|obs|recording)\b.*"
+    r"|switch\s+(?:to\s+)?(?:the\s+)?tab\b.*"
     r"|(?:click|tap|press)\s+(?:the\s+|on\s+(?:the\s+)?)?(?!ctrl|alt|shift|enter|esc|escape|space|tab|back|windows?\b).+(?:\bbutton\b|\bicon\b|\btab\b|\boption\b|\bsetting\b|\bmenu\b)"
     r"|(?:start|stop)\s+(?:the\s+)?recording)[.!?]*$",
     re.I,

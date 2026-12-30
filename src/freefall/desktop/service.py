@@ -41,6 +41,7 @@ from ..typed_text import scrub as scrub_typed
 from . import computer_use
 from .agent import DEFAULT_GROQ_MODEL, FAST_GROQ_MODEL, AgentCore, PendingApproval
 from .context import ContextEngine
+from .cooldowns import CooldownStore
 from .intent import resolve_intent
 from .patterns import (
     APPROVAL_STT_PROMPT as _APPROVAL_STT_PROMPT,
@@ -48,6 +49,7 @@ from .patterns import (
     CANCEL_TASK_RE as _CANCEL_TASK_RE,
     CLOSE_ATLAS_RE as _CLOSE_ATLAS_RE,
     CLOSE_WIN_RE as _CLOSE_WIN_RE,
+    DESCRIPTIVE_SWITCH_RE as _DESCRIPTIVE_SWITCH_RE,
     DIRECT_SCREEN_ACTION_RE as _DIRECT_SCREEN_ACTION_RE,
     EXISTING_OPEN_RE as _EXISTING_OPEN_RE,
     GREETING_RE as _GREETING_RE,
@@ -215,6 +217,7 @@ class DesktopService:
 
         self.stt_spec: str = stt_spec if stt_spec is not None else self._pick_default_stt()
         self.last_stt_used: str = self.stt_spec
+        self._cooldowns = CooldownStore(data_dir / "provider_cooldowns.json")
         self._stt_cooldowns: dict[str, float] = {}
         self.stt_language: str = self.cfg.stt_language or "en"
         self.mic_device: int | None = None
@@ -238,6 +241,7 @@ class DesktopService:
             on_control_required=self._notify_control_required,
             on_progress=lambda msg: self._emit_overlay("thinking", msg, force=True),
             context_engine=self.context,
+            cooldown_store=self._cooldowns,
         )
         self._last_overlay_status: dict[str, Any] = {"visible": False, "state": "idle", "text": ""}
         self._last_full_view: dict[str, Any] | None = None
@@ -331,7 +335,11 @@ class DesktopService:
             except Exception:
                 pass
         now = time.monotonic()
-        active = [s for s in ordered if self._stt_cooldowns.get(s, 0.0) <= now]
+        active = [
+            s
+            for s in ordered
+            if self._stt_cooldowns.get(s, 0.0) <= now and not self._cooldowns.is_cooling(f"stt:{s}")
+        ]
         if active:
             return active
         cloud = [s for s in ordered if not s.startswith(("whisper:", "parakeet:", "canary:"))]
@@ -383,6 +391,7 @@ class DesktopService:
                                 min(3600.0, float(m.group(1) or 0) * 3600 + float(m.group(2) or 0) * 60 + float(m.group(3) or 0)),
                             )
                     self._stt_cooldowns[spec] = time.monotonic() + cooldown
+                    self._cooldowns.set(f"stt:{spec}", cooldown)
                     last_exc = exc
                     continue
                 raise
@@ -1550,18 +1559,20 @@ class DesktopService:
         if m := _SWITCH_RE.match(text):
             raw_q = m.group(1).strip()
             query = windows_ops.clean_window_query(raw_q)
-            task.transition(TaskState.EXECUTING, f"switching to '{query}'")
-            task.add_action("win_switch", f"Focus window '{query}'")
-            task.start_action("win_switch")
-            try:
-                win = await asyncio.to_thread(windows_ops.switch_window, query)
-            except (ValueError, LookupError) as exc:
-                task.mark_failed("win_switch", str(exc))
-                task.fail(str(exc))
-                return f"Could not switch window: {exc}", "error"
-            task.mark_completed("win_switch")
-            task.complete(f"Switched to {win.title}")
-            return f"Switched to window: {win.title}", "local"
+            # Never hijack descriptive/in-app targets like "tab in which song is playing"
+            # or "dark mode" — let the universal Vision+UIA layer handle them!
+            if not _DESCRIPTIVE_SWITCH_RE.search(raw_q) and len(query.split()) <= 3:
+                try:
+                    win = await asyncio.to_thread(windows_ops.switch_window, query)
+                except (ValueError, LookupError):
+                    win = None
+                if win is not None:
+                    task.transition(TaskState.EXECUTING, f"switching to '{query}'")
+                    task.add_action("win_switch", f"Focus window '{query}'")
+                    task.start_action("win_switch")
+                    task.mark_completed("win_switch")
+                    task.complete(f"Switched to {win.title}")
+                    return f"Switched to window: {win.title}", "local"
 
         if m := _LIST_DIR_RE.match(text):
             path_arg = m.group(1).strip().strip('"').strip("'")
