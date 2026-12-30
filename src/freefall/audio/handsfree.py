@@ -304,7 +304,7 @@ class HandsFreeVoiceLoop:
                             continue
                         self._busy = True
                         if not paused:
-                            self._emit("thinking", "Thinking…")
+                            self._emit("thinking", "Transcribing…")
                         vad = self._new_vad()
                         self._turn_task = asyncio.create_task(self._run_turn(pcm))
         except asyncio.CancelledError:

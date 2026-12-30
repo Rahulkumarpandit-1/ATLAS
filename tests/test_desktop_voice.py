@@ -292,3 +292,36 @@ def test_stt_cloud_only_skips_local_and_orders_flash_preview(tmp_path, monkeypat
         assert fast_cands.index("gemini:gemini-3-flash-preview") < fast_cands.index("gemini:gemini-flash-lite-latest")
     finally:
         svc.close()
+
+
+def test_transcribe_emits_offline_status_and_live_transcript_preview(tmp_path, monkeypatch):
+    import asyncio
+
+    events: list[tuple[str, str]] = []
+
+    class _LocalFakeSTT:
+        vendor = ""
+        prompt = ""
+
+        async def transcribe(self, pcm: bytes, rate: int) -> str:
+            return "list windows"
+
+    monkeypatch.setattr("freefall.desktop.service.make_stt", lambda spec, cfg: _LocalFakeSTT())
+    monkeypatch.setattr("freefall.audio.local_speech.downloaded", lambda: "whisper:small")
+    monkeypatch.setattr("freefall.audio.local_speech.preload", lambda spec: None)
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="whisper:small",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    svc.set_overlay_listener(lambda s, t, *_args: events.append((s, t)))
+    try:
+        res = asyncio.run(svc.transcribe_pcm(b"\x00\x10" * 16000, 16000, submit=True))
+        assert res["transcript"] == "list windows"
+        texts = [t for _s, t in events]
+        assert any("Transcribing (offline)" in t for t in texts)
+        assert any("list windows" in t and "thinking" in t for t in texts)
+    finally:
+        svc.close()

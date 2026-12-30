@@ -406,6 +406,11 @@
   - `src/freefall/desktop/computer_use.py`: replaced both cold PowerShell clipboard `subprocess.run()` calls with stdlib Win32 `ctypes` (`OpenClipboard`/`GetClipboardData`/`SetClipboardData`), keeping password-manager blackout and secret refusal intact.
   - `src/freefall/desktop/service.py`: scoped `provider_cooldowns.json` to `Path(memory_path).parent` so unit tests never inherit live `~/.freefall` cooldowns (caught live when `test_desktop_voice.py` saw real Groq `429` cooldowns).
   - Deliberately kept `audio/early.py` strictly opt-in/local-only so cloud STT daily quota isn't doubled.
+- Warm offline STT preload & live caption pill transparency (2026-12-30):
+  - Diagnosed from live `provider_cooldowns.json` that ALL 5 cloud STT models (`groq:whisper-large-v3`, `groq:whisper-large-v3-turbo`, and all 3 Gemini models) hit `429` simultaneously while the brain itself was fast (`LOCAL_HI=2.9 ms`, `LIST_WIN=16.3 ms`, `CLIPBOARD=9.30 ms`, `AGENT_LLM=1,180.4 ms` on `openai/gpt-oss-20b`), forcing cold 24.4 s CPU `whisper:small` loads behind a generic `"Thinking…"` pill.
+  - `src/freefall/desktop/service.py`: reused upstream `local_speech.preload()` in a background daemon thread at startup (skipped for `fake:`/`off` services), emitted distinct `"Transcribing…"` / `"Transcribing (offline)…"` pill states, and showed live transcript captions (`“<command>” — thinking…`) before execution.
+  - `src/freefall/audio/handsfree.py`: changed initial post-VAD pill label from `"Thinking…"` → `"Transcribing…"`.
+  - Added `test_transcribe_emits_offline_status_and_live_transcript_preview`.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

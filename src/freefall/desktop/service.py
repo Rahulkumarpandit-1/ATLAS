@@ -255,6 +255,20 @@ class DesktopService:
 
             threading.Thread(target=uia_fast.warm_uia_worker, name="atlas-uia-warm", daemon=True).start()
             threading.Thread(target=computer_use.warm_screen_capture, name="atlas-mss-warm", daemon=True).start()
+            # Pre-warm downloaded offline STT (e.g. whisper:small) in background so 429 fallbacks
+            # skip the 24s cold ONNX load. Never runs for test fake/off services.
+            if self.stt_spec != "off" and not self.stt_spec.startswith("fake:"):
+                def _warm_local_stt() -> None:
+                    try:
+                        from ..audio import local_speech
+
+                        local_spec = local_speech.downloaded()
+                        if local_spec:
+                            local_speech.preload(local_spec)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_warm_local_stt, name="atlas-stt-warm", daemon=True).start()
 
         self.tts_spec: str = tts_spec if tts_spec is not None else ("windows" if sys.platform == "win32" else "off")
         self.tts_enabled: bool = False
@@ -363,6 +377,13 @@ class DesktopService:
         self.cfg.stt_language = "" if self.stt_language == "auto" else self.stt_language
         last_exc: Exception | None = None
         for spec in self._stt_candidates(cloud_only=cloud_only):
+            is_local = spec.startswith(("whisper:", "parakeet:", "canary:"))
+            if prompt is None and not self.voice_paused:
+                self._emit_overlay(
+                    "thinking",
+                    "Transcribing (offline)…" if is_local else "Transcribing…",
+                    force=True,
+                )
             stt = make_stt(spec, self.cfg)
             if hasattr(stt, "prompt") and getattr(stt, "vendor", "") in ("groq", "openai"):
                 stt.prompt = prompt if prompt is not None else STT_VOCAB_PROMPT
@@ -443,6 +464,8 @@ class DesktopService:
                 self._emit_overlay("paused", "Paused — say 'ATLAS' or 'Start' (Ctrl+Alt+Space to exit mic)", force=True)
                 out["skipped"] = "paused"
                 return out
+            short_cmd = transcript if len(transcript) <= 52 else transcript[:51].rstrip() + "…"
+            self._emit_overlay("thinking", f"“{short_cmd}” — thinking…", force=True)
             out["command"] = await self.submit_command(transcript)
         return out
 
