@@ -388,6 +388,9 @@
   - `src/freefall/desktop/agent.py`: wired `AdapterRegistry`, per-task fenced cross-app `_scratchpad`, and universal tools (`observe_app`, `read_active_app`, `clipboard_read`, `clipboard_write`, `scratchpad_save`, `scratchpad_get`, `save_ui_hint`).
   - Added `tests/test_universal_eval.py` evaluating unfamiliar apps, exe disambiguation, cross-app scratchpad/clipboard safety, scoped `ui_hint` memory, CDP→UIA fallback, and live Windows checks.
   - Real catches during testing: (1) added `gsk_` (Groq) token shape to `src/freefall/redact.py` (closes secret-scrub gap across logs, memory, scratchpad, and clipboard); (2) added `'antigravity ide.exe'` (with space, spotted live) to `context.py` and `adapters/vscode.py`; (3) added explicit empty-text note in `BrowserAdapter.read_text()` when CDP is off so planner pivots cleanly to Vision.
+- Phase E — `service.py` pattern modularization & GitHub push (2026-12-30):
+  - Pushed Universal Computer Intelligence upgrades (`a3e5429`, `SECRET_HITS=0`, 21 files).
+  - Extracted voice/approval/fast-path regexes, STT prompts, `KNOWN_TARGET_APPS`, and `parse_voice_approval()` from `src/freefall/desktop/service.py` into `src/freefall/desktop/patterns.py` (`-122` lines in `service.py`, full re-exports for zero breakage).
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.
