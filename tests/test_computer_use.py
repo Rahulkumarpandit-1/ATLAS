@@ -212,7 +212,7 @@ def test_open_file_executable_asks_approval_and_rate_limit_fallback(tmp_path):
         agent._model_cooldowns[agent.groq_model] = time.monotonic() + 60.0
         cands = agent._groq_candidates()
         assert agent.groq_model not in cands
-        assert cands[0] == "openai/gpt-oss-120b"
+        assert cands[0] == "openai/gpt-oss-20b"
     finally:
         mem.close()
 

@@ -37,7 +37,7 @@ from ..typed_text import remember as remember_typed
 from ..types import DisplayGeometry
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_GROUND_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_GROUND_MODEL = "gemini-3-flash-preview"
 
 _RISKY_LABEL_RE = re.compile(
     r"\b(send|delete|remove|trash|erase|pay|buy|purchase|checkout|place\s+order|"
@@ -349,7 +349,7 @@ async def ground_target_gemini(
             f"{GEMINI_BASE_URL}/models/{model}:generateContent",
             headers={"x-goog-api-key": api_key, "content-type": "application/json"},
             json=payload,
-            timeout=httpx.Timeout(connect=10.0, read=25.0, write=15.0, pool=10.0),
+            timeout=httpx.Timeout(connect=6.0, read=10.0, write=8.0, pool=6.0),
         )
     except httpx.HTTPError as exc:
         return {"ok": False, "found": False, "error": f"grounding failed ({type(exc).__name__}): {redact(str(exc))}"}
@@ -582,7 +582,7 @@ async def act_on_screen_gemini(
             f"{GEMINI_BASE_URL}/models/{model}:generateContent",
             headers={"x-goog-api-key": api_key, "content-type": "application/json"},
             json=payload,
-            timeout=httpx.Timeout(connect=10.0, read=25.0, write=15.0, pool=10.0),
+            timeout=httpx.Timeout(connect=6.0, read=10.0, write=8.0, pool=6.0),
         )
     except httpx.HTTPError as exc:
         return {"ok": False, "found": False, "error": f"vision-action failed ({type(exc).__name__}): {redact(str(exc))}"}

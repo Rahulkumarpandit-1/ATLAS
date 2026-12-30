@@ -46,10 +46,10 @@ from .adapters import AdapterRegistry
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
-DEFAULT_GROQ_MODEL = "qwen/qwen3.8-27b"
-FAST_GROQ_MODEL = "qwen/qwen3.8-27b"
-FALLBACK_GROQ_MODELS = ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
-DEFAULT_VISION_MODEL = "gemini-3.1-flash-lite"
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+FAST_GROQ_MODEL = "openai/gpt-oss-120b"
+FALLBACK_GROQ_MODELS = ("openai/gpt-oss-20b", "qwen/qwen3.8-27b")
+DEFAULT_VISION_MODEL = "gemini-3-flash-preview"
 RATE_LIMIT_COOLDOWN_S = 60.0
 MAX_STEPS = 10
 
@@ -193,7 +193,7 @@ async def describe_screen_gemini(question: str, api_key: str, *, model: str = DE
             f"{GEMINI_BASE_URL}/models/{model}:generateContent",
             headers={"x-goog-api-key": api_key, "content-type": "application/json"},
             json=payload,
-            timeout=httpx.Timeout(connect=10.0, read=25.0, write=15.0, pool=10.0),
+            timeout=httpx.Timeout(connect=6.0, read=10.0, write=8.0, pool=6.0),
         )
     except httpx.HTTPError as exc:
         return {"ok": False, "error": f"Gemini vision request failed ({type(exc).__name__}): {redact(str(exc))}"}
@@ -452,8 +452,8 @@ class AgentCore:
             gc = client(GEMINI_OPENAI_URL)
             gem_messages = _sanitize_messages_for_gemini(messages)
             now = time.monotonic()
-            # gemini-3-flash-preview measured ~1.76s vs gemini-flash-lite-latest timing out (>8s).
-            gem_models = [self.vision_model, "gemini-3-flash-preview", "gemini-flash-lite-latest"]
+            # Live profiled 2026-12-30: gemini-3-flash-preview 2.98s vs gemini-3.1-flash-lite 8.49s ReadTimeout.
+            gem_models = ["gemini-3-flash-preview", self.vision_model, "gemini-flash-lite-latest"]
             seen_g: list[str] = []
             for gm in gem_models:
                 if gm not in seen_g and not self._is_model_cooling(f"gemini:{gm}", now):
@@ -538,13 +538,13 @@ class AgentCore:
         }
         return res
 
-    async def _refresh_ui_snapshot(self, hwnd: int = 0) -> None:
-        """Refresh the cached live interactive UIA element map for the active/specified window."""
-        dump = await asyncio.to_thread(uia_fast.dump_ui_elements, hwnd, max_elements=75, timeout_s=4.5)
+    async def _refresh_ui_snapshot(self, hwnd: int = 0, *, timeout_s: float = 1.2) -> None:
+        """Refresh the cached live interactive UIA element map quickly without stalling Vision."""
+        dump = await asyncio.to_thread(uia_fast.dump_ui_elements, hwnd, max_elements=60, timeout_s=timeout_s)
         if dump.get("ok") and dump.get("elements"):
             els = dump["elements"]
             self._last_ui_elements = {int(e["id"]): e for e in els if "id" in e}
-            self._last_ui_text = uia_fast.format_elements_block(els, max_items=70)
+            self._last_ui_text = uia_fast.format_elements_block(els, max_items=55)
             self._last_ui_hwnd = hwnd
         else:
             self._last_ui_elements = {}

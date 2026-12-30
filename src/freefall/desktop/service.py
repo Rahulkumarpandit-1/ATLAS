@@ -1626,7 +1626,8 @@ class DesktopService:
                 break
 
         self._emit_overlay("thinking", "Inspecting screen & controls…", force=True)
-        await self.agent._refresh_ui_snapshot(target_hwnd)
+        # Bounded 1.0 s UIA lookup so slow Electron trees never stall Vision.
+        await self.agent._refresh_ui_snapshot(target_hwnd, timeout_s=1.0)
         plan = await computer_use.act_on_screen_gemini(
             text,
             gem_key,
