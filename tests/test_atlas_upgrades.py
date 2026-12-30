@@ -154,7 +154,7 @@ def test_act_on_screen_discord_mic_uses_uia_id_and_verifies_toggle(monkeypatch):
             ]
         )
 
-        async def fake_act(goal, api_key, *, elements_text="", model=""):
+        async def fake_act(goal, api_key, *, elements_text="", model="", pregrabbed=None):
             assert "discord" in goal.casefold()
             assert '[14] Button "Mute"' in elements_text
             return {

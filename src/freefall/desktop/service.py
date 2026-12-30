@@ -217,7 +217,8 @@ class DesktopService:
 
         self.stt_spec: str = stt_spec if stt_spec is not None else self._pick_default_stt()
         self.last_stt_used: str = self.stt_spec
-        self._cooldowns = CooldownStore(data_dir / "provider_cooldowns.json")
+        cooldown_dir = Path(memory_path).parent if str(memory_path) != ":memory:" else data_dir
+        self._cooldowns = CooldownStore(cooldown_dir / "provider_cooldowns.json")
         self._stt_cooldowns: dict[str, float] = {}
         self.stt_language: str = self.cfg.stt_language or "en"
         self.mic_device: int | None = None
@@ -253,6 +254,7 @@ class DesktopService:
             from . import uia_fast
 
             threading.Thread(target=uia_fast.warm_uia_worker, name="atlas-uia-warm", daemon=True).start()
+            threading.Thread(target=computer_use.warm_screen_capture, name="atlas-mss-warm", daemon=True).start()
 
         self.tts_spec: str = tts_spec if tts_spec is not None else ("windows" if sys.platform == "win32" else "off")
         self.tts_enabled: bool = False
@@ -1626,13 +1628,17 @@ class DesktopService:
                 break
 
         self._emit_overlay("thinking", "Inspecting screen & controls…", force=True)
-        # Bounded 1.0 s UIA lookup so slow Electron trees never stall Vision.
-        await self.agent._refresh_ui_snapshot(target_hwnd, timeout_s=1.0)
+        # Run screenshot capture + bounded 1.0 s UIA lookup IN PARALLEL to cut ~200-1000 ms!
+        pregrab, _ = await asyncio.gather(
+            computer_use.pregrab_safe_screen(),
+            self.agent._refresh_ui_snapshot(target_hwnd, timeout_s=1.0),
+        )
         plan = await computer_use.act_on_screen_gemini(
             text,
             gem_key,
             elements_text=self.agent._last_ui_text,
             model=self.agent.vision_model,
+            pregrabbed=pregrab,
         )
         if plan.get("blocked") == "password_manager":
             msg = str(plan.get("error") or "Blocked screenshot capture on sensitive window.")

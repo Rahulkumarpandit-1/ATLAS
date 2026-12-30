@@ -80,42 +80,83 @@ def _fn(name: str, desc: str, props: dict[str, Any] | None = None, req: list[str
 
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
-    _fn("open_app", "Launch installed Windows app.", {"name": {"type": "string"}}, ["name"]),
-    _fn("open_url", "Open site alias, domain, or https URL in Chrome.", {"target": {"type": "string"}, "browser": {"type": "string"}, "current_tab": {"type": "boolean"}}, ["target"]),
+    _fn("open_app", "Launch Windows app.", {"name": {"type": "string"}}, ["name"]),
+    _fn("open_url", "Open site/URL in Chrome.", {"target": {"type": "string"}, "browser": {"type": "string"}, "current_tab": {"type": "boolean"}}, ["target"]),
     _fn("search_web", "Google search in Chrome.", {"query": {"type": "string"}, "browser": {"type": "string"}, "current_tab": {"type": "boolean"}}, ["query"]),
-    _fn("research_web", "Fetch real web snippets for news, research, or trip planning (no tab opened).", {"query": {"type": "string"}}, ["query"]),
-    _fn("read_open_browser_page", "Read visible text of active Chrome tab via loopback CDP (requires Chrome CDP on 9222)."),
-    _fn("search_youtube", "YouTube search in Chrome (clean query).", {"query": {"type": "string"}, "browser": {"type": "string"}, "current_tab": {"type": "boolean"}}, ["query"]),
-    _fn("play_youtube", "Play top YouTube video directly in Chrome.", {"query": {"type": "string"}, "browser": {"type": "string"}, "current_tab": {"type": "boolean"}}, ["query"]),
-    _fn("media_control", "Media/volume key: play_pause,pause,resume,stop,next,prev,mute,volume_up,volume_down.", {"action": {"type": "string"}, "steps": {"type": "integer"}}, ["action"]),
-    _fn("list_windows", "List visible windows."),
-    _fn("switch_window", "Focus window matching title.", {"title": {"type": "string"}}, ["title"]),
-    _fn("close_app", "Close window by title (asks approval).", {"title": {"type": "string"}}, ["title"]),
-    _fn("list_directory", "List folder entries.", {"path": {"type": "string"}}, ["path"]),
-    _fn("read_text_file", "Read UTF-8 text file (untrusted data).", {"path": {"type": "string"}}, ["path"]),
-    _fn("create_directory", "Create folder (asks approval).", {"path": {"type": "string"}}, ["path"]),
-    _fn("remember_preference", "Save non-secret user preference.", {"key": {"type": "string"}, "value": {"type": "string"}}, ["key", "value"]),
-    _fn("recall_memory", "Search saved memory.", {"query": {"type": "string"}}),
-    _fn("describe_screen", "Capture & explain screen with Vision.", {"question": {"type": "string"}}, ["question"]),
-    _fn("observe_app", "Inspect active app via best adapter (DOM/Explorer/IDE/UIA) and capabilities."),
-    _fn("read_active_app", "Read visible non-password text from active app (DOM/UIA, untrusted data).", {"max_chars": {"type": "integer"}}),
-    _fn("clipboard_read", "Read clipboard text (blocked on password managers/secrets; untrusted data)."),
-    _fn("clipboard_write", "Copy non-secret text to Windows clipboard.", {"text": {"type": "string"}}, ["text"]),
-    _fn("scratchpad_save", "Save cross-app working item (e.g. text/url/path) for later steps.", {"key": {"type": "string"}, "value": {"type": "string"}, "source_app": {"type": "string"}}, ["key", "value"]),
-    _fn("scratchpad_get", "Read saved cross-app working item(s).", {"key": {"type": "string"}}),
-    _fn("save_ui_hint", "Save verified per-app UI hint (scoped by exe, no secrets).", {"app_exe": {"type": "string"}, "hint_key": {"type": "string"}, "hint_value": {"type": "string"}}, ["app_exe", "hint_key", "hint_value"]),
-    _fn("take_screenshot", "Save a full-res PNG screenshot to Pictures\\Screenshots (optionally open it).", {"open_after": {"type": "boolean"}}),
-    _fn("find_files", "Find files/folders on Desktop/Docs/Downloads/Games.", {"query": {"type": "string"}}, ["query"]),
+    _fn("research_web", "Fetch web/news snippets.", {"query": {"type": "string"}}, ["query"]),
+    _fn("read_open_browser_page", "Read active Chrome CDP tab."),
+    _fn("search_youtube", "YouTube search in Chrome.", {"query": {"type": "string"}, "browser": {"type": "string"}, "current_tab": {"type": "boolean"}}, ["query"]),
+    _fn("play_youtube", "Play top YouTube video.", {"query": {"type": "string"}, "browser": {"type": "string"}, "current_tab": {"type": "boolean"}}, ["query"]),
+    _fn("media_control", "Media/vol: play_pause,pause,resume,stop,next,prev,mute,volume_up,volume_down.", {"action": {"type": "string"}, "steps": {"type": "integer"}}, ["action"]),
+    _fn("list_windows", "List open windows."),
+    _fn("switch_window", "Focus window by title.", {"title": {"type": "string"}}, ["title"]),
+    _fn("close_app", "Close window (approval).", {"title": {"type": "string"}}, ["title"]),
+    _fn("list_directory", "List folder.", {"path": {"type": "string"}}, ["path"]),
+    _fn("read_text_file", "Read text file.", {"path": {"type": "string"}}, ["path"]),
+    _fn("create_directory", "Create folder (approval).", {"path": {"type": "string"}}, ["path"]),
+    _fn("remember_preference", "Save preference.", {"key": {"type": "string"}, "value": {"type": "string"}}, ["key", "value"]),
+    _fn("recall_memory", "Search memory.", {"query": {"type": "string"}}),
+    _fn("describe_screen", "Explain screen (Vision).", {"question": {"type": "string"}}, ["question"]),
+    _fn("observe_app", "Inspect active app adapter."),
+    _fn("read_active_app", "Read active app text.", {"max_chars": {"type": "integer"}}),
+    _fn("clipboard_read", "Read clipboard text."),
+    _fn("clipboard_write", "Copy text to clipboard.", {"text": {"type": "string"}}, ["text"]),
+    _fn("scratchpad_save", "Save cross-app item.", {"key": {"type": "string"}, "value": {"type": "string"}, "source_app": {"type": "string"}}, ["key", "value"]),
+    _fn("scratchpad_get", "Read cross-app item(s).", {"key": {"type": "string"}}),
+    _fn("save_ui_hint", "Save per-app UI hint.", {"app_exe": {"type": "string"}, "hint_key": {"type": "string"}, "hint_value": {"type": "string"}}, ["app_exe", "hint_key", "hint_value"]),
+    _fn("take_screenshot", "Save PNG screenshot.", {"open_after": {"type": "boolean"}}),
+    _fn("find_files", "Find local files.", {"query": {"type": "string"}}, ["query"]),
     _fn("open_file", "Open file (.exe asks approval).", {"path": {"type": "string"}}, ["path"]),
-    _fn("open_whatsapp_chat", "Open WhatsApp contact chat via Ctrl+F (no send).", {"contact": {"type": "string"}}, ["contact"]),
-    _fn("click_element_id", "Click a numbered interactive control [id] from the live UI controls list.", {"element_id": {"type": "integer"}, "button": {"type": "string"}, "double": {"type": "boolean"}}, ["element_id"]),
-    _fn("act_on_screen", "See live screenshot + UI controls in ONE Vision step and act on the right control semantically (best for icon buttons & uncoded apps like Discord/OBS/Settings).", {"goal": {"type": "string"}}, ["goal"]),
-    _fn("type_into_field", "Find field with Vision, click, and type.", {"target": {"type": "string"}, "text": {"type": "string"}, "press_enter": {"type": "boolean"}}, ["target", "text"]),
-    _fn("click_on_screen", "Find UI element by label (UIA then Vision) and click.", {"target": {"type": "string"}, "button": {"type": "string"}, "double": {"type": "boolean"}}, ["target"]),
-    _fn("type_on_screen", "Type into focused field (Enter asks approval).", {"text": {"type": "string"}, "press_enter": {"type": "boolean"}}, ["text"]),
-    _fn("press_key", "Press key/chord e.g. ctrl+f, enter, escape.", {"combo": {"type": "string"}}, ["combo"]),
-    _fn("scroll_screen", "Scroll active window up or down.", {"direction": {"type": "string"}, "amount": {"type": "integer"}}, ["direction"]),
+    _fn("open_whatsapp_chat", "Open WhatsApp chat.", {"contact": {"type": "string"}}, ["contact"]),
+    _fn("click_element_id", "Click UI control [id].", {"element_id": {"type": "integer"}, "button": {"type": "string"}, "double": {"type": "boolean"}}, ["element_id"]),
+    _fn("act_on_screen", "Vision+UIA single-step action.", {"goal": {"type": "string"}}, ["goal"]),
+    _fn("type_into_field", "Click field and type.", {"target": {"type": "string"}, "text": {"type": "string"}, "press_enter": {"type": "boolean"}}, ["target", "text"]),
+    _fn("click_on_screen", "Click UI label.", {"target": {"type": "string"}, "button": {"type": "string"}, "double": {"type": "boolean"}}, ["target"]),
+    _fn("type_on_screen", "Type into focused field.", {"text": {"type": "string"}, "press_enter": {"type": "boolean"}}, ["text"]),
+    _fn("press_key", "Press key/chord.", {"combo": {"type": "string"}}, ["combo"]),
+    _fn("scroll_screen", "Scroll up/down.", {"direction": {"type": "string"}, "amount": {"type": "integer"}}, ["direction"]),
 ]
+
+_CORE_TOOLS = frozenset(
+    {
+        "open_app",
+        "open_url",
+        "search_web",
+        "research_web",
+        "play_youtube",
+        "media_control",
+        "list_windows",
+        "switch_window",
+        "close_app",
+        "describe_screen",
+        "observe_app",
+        "read_active_app",
+        "act_on_screen",
+        "type_into_field",
+        "press_key",
+        "scroll_screen",
+    }
+)
+_TOOL_GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("file", "folder", "dir", "path", "document", "pdf", "txt", "game", "code", "project", "log"), ("find_files", "open_file", "list_directory", "read_text_file", "create_directory")),
+    (("copy", "paste", "clip", "transfer", "share", "send", "move", "error", "reddit", "discord", "post", "email", "attach"), ("clipboard_read", "clipboard_write", "scratchpad_save", "scratchpad_get")),
+    (("remember", "memory", "prefer", "recall", "saved", "forgot", "note", "hint", "learn"), ("remember_preference", "recall_memory", "save_ui_hint")),
+    (("whatsapp", "chat", "message", "contact"), ("open_whatsapp_chat", "type_on_screen")),
+    (("youtube", "song", "music", "video"), ("search_youtube", "play_youtube")),
+    (("screenshot", "snap", "capture"), ("take_screenshot",)),
+    (("tab", "page", "article", "summarize", "browser", "chrome", "brave", "read"), ("read_open_browser_page",)),
+    (("type", "write", "enter", "click", "button", "ui"), ("click_element_id", "click_on_screen", "type_on_screen")),
+)
+
+
+def select_tools_for_query(user_text: str) -> list[dict[str, Any]]:
+    """Return compact core tools plus only query-relevant tool groups (cuts TPM ~45-50%)."""
+    low = (user_text or "").casefold()
+    wanted = set(_CORE_TOOLS)
+    for keywords, names in _TOOL_GROUPS:
+        if any(k in low for k in keywords):
+            wanted.update(names)
+    return [t for t in TOOL_SCHEMAS if t["function"]["name"] in wanted]
 
 MEDIUM_RISK_TOOLS = frozenset({"create_directory", "close_app"})
 DESKTOP_CONTROL_TOOLS = frozenset(
@@ -865,12 +906,18 @@ class AgentCore:
                     if not goal:
                         return {"ok": False, "error": "goal cannot be empty"}
                     if not self._last_ui_text:
-                        await self._refresh_ui_snapshot(self._last_ui_hwnd or 0)
+                        pregrab, _ = await asyncio.gather(
+                            computer_use.pregrab_safe_screen(),
+                            self._refresh_ui_snapshot(self._last_ui_hwnd or 0, timeout_s=1.0),
+                        )
+                    else:
+                        pregrab = await computer_use.pregrab_safe_screen()
                     plan = await computer_use.act_on_screen_gemini(
                         goal,
                         gem_key,
                         elements_text=self._last_ui_text,
                         model=self.vision_model,
+                        pregrabbed=pregrab,
                     )
                     if not plan.get("ok") or not plan.get("found"):
                         return plan
@@ -1028,6 +1075,7 @@ class AgentCore:
         )
         force_tool_once = False
 
+        active_tools = select_tools_for_query(user_text)
         for step in range(MAX_STEPS):
             task.check_timeout()
             if task.is_terminal:
@@ -1035,7 +1083,7 @@ class AgentCore:
             t0 = time.perf_counter()
             choice_mode = "required" if force_tool_once else "auto"
             force_tool_once = False
-            data = await self._call_groq(messages, TOOL_SCHEMAS, tool_choice=choice_mode)
+            data = await self._call_groq(messages, active_tools, tool_choice=choice_mode)
             model_ms_total += (time.perf_counter() - t0) * 1000
 
             choice = (data.get("choices") or [{}])[0]

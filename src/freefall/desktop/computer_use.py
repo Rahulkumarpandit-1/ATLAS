@@ -191,6 +191,36 @@ def grab_safe_screen(display: DisplayGeometry, max_edge: int) -> tuple[Any, list
     return mask_sensitive_regions(img, display, visible_sensitive_rects())
 
 
+def warm_screen_capture() -> bool:
+    """Pre-initialize `mss` once in background so the first real capture is ~90 ms instead of ~830 ms."""
+    if sys.platform != "win32":
+        return False
+    try:
+        displays = list_displays()
+        if displays:
+            make_backend("mss").grab(displays[0], 320)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+async def pregrab_safe_screen(max_edge: int = 1280) -> dict[str, Any]:
+    """Async pre-capture (with background blackout) suitable for `asyncio.gather` with UIA dump."""
+    blocked_title = await asyncio.to_thread(sensitive_window_active)
+    if blocked_title:
+        return {"blocked": "password_manager", "title": blocked_title}
+    displays = await asyncio.to_thread(list_displays)
+    if not displays:
+        return {"error": "no display detected"}
+    display = displays[0]
+    t0 = time.perf_counter()
+    img, masked = await asyncio.to_thread(grab_safe_screen, display, max_edge)
+    jpeg = await asyncio.to_thread(encode_jpeg, img, 72)
+    cap_ms = (time.perf_counter() - t0) * 1000
+    return {"display": display, "jpeg": jpeg, "cap_ms": cap_ms, "masked": masked}
+
+
 def save_screenshot(*, output_dir: Path | None = None, open_after: bool = False) -> dict[str, Any]:
     """Capture a full-resolution PNG screenshot of the primary display and verify it saved.
 
@@ -506,6 +536,7 @@ async def act_on_screen_gemini(
     *,
     elements_text: str = "",
     model: str = DEFAULT_GROUND_MODEL,
+    pregrabbed: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Single-call multimodal Vision + UIA perception step for ANY uncoded app/task.
 
@@ -514,22 +545,37 @@ async def act_on_screen_gemini(
     the user meant (e.g. "turn off the discord current channel joined mic" ->
     click [14] Button "Mute" in bottom-left voice controls) in ONE round-trip!
     """
-    blocked_title = await asyncio.to_thread(sensitive_window_active)
-    if blocked_title:
-        return {
-            "ok": False,
-            "found": False,
-            "blocked": "password_manager",
-            "error": f"Blocked screenshot capture while sensitive window {blocked_title!r} is active.",
-        }
-    displays = await asyncio.to_thread(list_displays)
-    if not displays:
-        return {"ok": False, "found": False, "error": "no display detected"}
-    display = displays[0]
-    t0 = time.perf_counter()
-    img, _masked = await asyncio.to_thread(grab_safe_screen, display, 1280)
-    jpeg = await asyncio.to_thread(encode_jpeg, img, 72)
-    cap_ms = (time.perf_counter() - t0) * 1000
+    if pregrabbed is not None:
+        if pregrabbed.get("blocked") == "password_manager":
+            bt = pregrabbed.get("title", "sensitive window")
+            return {
+                "ok": False,
+                "found": False,
+                "blocked": "password_manager",
+                "error": f"Blocked screenshot capture while sensitive window {bt!r} is active.",
+            }
+        if pregrabbed.get("error"):
+            return {"ok": False, "found": False, "error": str(pregrabbed["error"])}
+        display = pregrabbed["display"]
+        jpeg = pregrabbed["jpeg"]
+        cap_ms = float(pregrabbed.get("cap_ms", 0.0))
+    else:
+        blocked_title = await asyncio.to_thread(sensitive_window_active)
+        if blocked_title:
+            return {
+                "ok": False,
+                "found": False,
+                "blocked": "password_manager",
+                "error": f"Blocked screenshot capture while sensitive window {blocked_title!r} is active.",
+            }
+        displays = await asyncio.to_thread(list_displays)
+        if not displays:
+            return {"ok": False, "found": False, "error": "no display detected"}
+        display = displays[0]
+        t0 = time.perf_counter()
+        img, _masked = await asyncio.to_thread(grab_safe_screen, display, 1280)
+        jpeg = await asyncio.to_thread(encode_jpeg, img, 72)
+        cap_ms = (time.perf_counter() - t0) * 1000
     b64 = base64.b64encode(jpeg).decode("ascii")
 
     uia_section = (
@@ -806,8 +852,80 @@ def open_local_file(path: str | Path, *, allow_executable: bool = False) -> str:
     return str(target)
 
 
+def _win_clipboard_get() -> str:
+    """Read CF_UNICODETEXT via stdlib Win32 ctypes (~<2 ms, zero PowerShell spawn)."""
+    import ctypes
+
+    cf_unicodetext = 13
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+
+    if not user32.OpenClipboard(None):
+        raise OSError("could not open clipboard")
+    try:
+        if not user32.IsClipboardFormatAvailable(cf_unicodetext):
+            return ""
+        handle = user32.GetClipboardData(cf_unicodetext)
+        if not handle:
+            return ""
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr) or ""
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+
+def _win_clipboard_set(value: str) -> None:
+    """Write CF_UNICODETEXT via stdlib Win32 ctypes (~<2 ms, zero PowerShell spawn)."""
+    import ctypes
+
+    cf_unicodetext = 13
+    gmem_moveable = 0x0002
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+
+    data = (value + "\0").encode("utf-16-le")
+    handle = kernel32.GlobalAlloc(gmem_moveable, len(data))
+    if not handle:
+        raise MemoryError("GlobalAlloc failed for clipboard")
+    ptr = kernel32.GlobalLock(handle)
+    if not ptr:
+        kernel32.GlobalFree(handle)
+        raise OSError("GlobalLock failed for clipboard")
+    try:
+        ctypes.memmove(ptr, data, len(data))
+    finally:
+        kernel32.GlobalUnlock(handle)
+    if not user32.OpenClipboard(None):
+        kernel32.GlobalFree(handle)
+        raise OSError("could not open clipboard")
+    try:
+        user32.EmptyClipboard()
+        if not user32.SetClipboardData(cf_unicodetext, handle):
+            kernel32.GlobalFree(handle)
+            raise OSError("SetClipboardData failed")
+    finally:
+        user32.CloseClipboard()
+
+
 def read_clipboard(*, max_chars: int = 2400) -> dict[str, Any]:
-    """Read text from the Windows clipboard safely (fails closed on password managers, scrubs secrets)."""
+    """Read text from the Windows clipboard safely (<2 ms ctypes; fails closed on password managers)."""
     if sys.platform != "win32":
         return {"ok": False, "error": "clipboard read only supported on Windows"}
     blocked = sensitive_window_active()
@@ -817,25 +935,10 @@ def read_clipboard(*, max_chars: int = 2400) -> dict[str, Any]:
             "blocked": "password_manager",
             "error": f"Blocked clipboard read while sensitive window {blocked!r} is active.",
         }
-    import subprocess
-
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=3.0,
-            creationflags=flags,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "clipboard read timed out"}
-    if proc.returncode != 0:
-        return {"ok": False, "error": "clipboard read failed"}
-    raw = proc.stdout or ""
+        raw = _win_clipboard_get()
+    except OSError as exc:
+        return {"ok": False, "error": f"clipboard read failed: {exc}"}
     if redact(raw) != raw:
         return {"ok": False, "blocked": "secret_detected", "error": "Clipboard appears to contain a secret; refused to expose it."}
     cap = max(100, min(6000, int(max_chars)))
@@ -844,7 +947,7 @@ def read_clipboard(*, max_chars: int = 2400) -> dict[str, Any]:
 
 
 def write_clipboard(text: str) -> dict[str, Any]:
-    """Write safe non-secret text to the Windows clipboard (never interpolates text into shell)."""
+    """Write safe non-secret text to the Windows clipboard (<2 ms ctypes; refuses secrets)."""
     if sys.platform != "win32":
         return {"ok": False, "error": "clipboard write only supported on Windows"}
     value = str(text or "")
@@ -854,24 +957,9 @@ def write_clipboard(text: str) -> dict[str, Any]:
         return {"ok": False, "error": "clipboard text exceeds 4000 character cap"}
     if redact(value) != value:
         return {"ok": False, "blocked": "secret_detected", "error": "Refused to write secret-like text to clipboard."}
-    import subprocess
-
     remember_typed(value)
-    env = os.environ.copy()
-    env["ATLAS_CLIP_TEXT"] = value
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value $env:ATLAS_CLIP_TEXT"],
-            capture_output=True,
-            text=True,
-            timeout=3.0,
-            env=env,
-            creationflags=flags,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "clipboard write timed out"}
-    if proc.returncode != 0:
-        return {"ok": False, "error": "clipboard write failed"}
+        _win_clipboard_set(value)
+    except (OSError, MemoryError) as exc:
+        return {"ok": False, "error": f"clipboard write failed: {exc}"}
     return {"ok": True, "chars": len(value)}

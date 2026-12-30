@@ -265,7 +265,7 @@ def test_switch_to_playing_song_tab_routes_to_direct_vision_not_switch_window(tm
         },
     )
 
-    async def fake_act(goal, api_key, *, elements_text="", model=""):
+    async def fake_act(goal, api_key, *, elements_text="", model="", pregrabbed=None):
         assert "song is playing" in goal.casefold()
         return {
             "ok": True,
@@ -305,3 +305,55 @@ def test_switch_to_playing_song_tab_routes_to_direct_vision_not_switch_window(tm
         assert "Gata Only" in res["reply"]
     finally:
         svc.close()
+
+
+def test_dynamic_tool_selection_cuts_prompt_tokens():
+    import json
+
+    from freefall.desktop.agent import SYSTEM_PROMPT, TOOL_SCHEMAS, select_tools_for_query
+
+    full_chars = len(json.dumps(TOOL_SCHEMAS))
+    simple = select_tools_for_query("turn off my discord mic")
+    simple_chars = len(json.dumps(simple))
+    assert len(simple) < len(TOOL_SCHEMAS)
+    assert simple_chars < full_chars * 0.65  # >35% reduction on simple queries
+    est_tokens = (len(SYSTEM_PROMPT) + simple_chars) // 4
+    assert est_tokens < 1400
+
+    # Specialized tools attach automatically when relevant.
+    clip_names = {t["function"]["name"] for t in select_tools_for_query("copy the error from vscode and paste into discord")}
+    assert {"clipboard_read", "clipboard_write", "scratchpad_save", "scratchpad_get", "find_files"} <= clip_names
+
+    wa_names = {t["function"]["name"] for t in select_tools_for_query("open whatsapp chat with mom")}
+    assert "open_whatsapp_chat" in wa_names
+
+
+def test_pregrabbed_password_manager_blocks_act_on_screen():
+    res = asyncio.run(
+        computer_use.act_on_screen_gemini(
+            "click button",
+            "dummy-key",
+            pregrabbed={"blocked": "password_manager", "title": "1Password"},
+        )
+    )
+    assert res["ok"] is False
+    assert res.get("blocked") == "password_manager"
+    assert "1Password" in res["error"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows only")
+def test_win32_ctypes_clipboard_roundtrip_is_instant():
+    import time
+
+    orig = computer_use._win_clipboard_get()
+    try:
+        t0 = time.perf_counter()
+        w = computer_use.write_clipboard("ATLAS clipboard speed test 123")
+        r = computer_use.read_clipboard()
+        ms = (time.perf_counter() - t0) * 1000
+        assert w["ok"] is True and r["ok"] is True
+        assert r["text"] == "ATLAS clipboard speed test 123"
+        assert ms < 100.0  # Win32 ctypes takes <2 ms vs 500-1500 ms PowerShell
+    finally:
+        if orig:
+            computer_use._win_clipboard_set(orig)

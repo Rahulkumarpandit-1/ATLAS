@@ -340,7 +340,7 @@ def test_direct_screen_action_skips_groq_and_verifies_discord_mic(tmp_path, monk
         },
     )
 
-    async def fake_act(goal, api_key, *, elements_text="", model=""):
+    async def fake_act(goal, api_key, *, elements_text="", model="", pregrabbed=None):
         assert "discord" in goal.casefold()
         assert '[35] Button "Mute"' in elements_text
         return {
