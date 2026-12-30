@@ -82,6 +82,94 @@ _RISKY_COMBOS = (
 _EXEC_EXTENSIONS = frozenset({".exe", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".msi", ".scr", ".com", ".reg", ".hta"})
 _SKIP_DIRS = frozenset({".git", ".venv", "node_modules", "__pycache__", ".scratch", "AppData", "$RECYCLE.BIN"})
 
+# Mirrors upstream clients/windows/src/winlist.rs & capture/backends.py blackout list.
+_SENSITIVE_WINDOW_RE = re.compile(
+    r"\b(?:1password|bitwarden|keepass(?:xc)?|lastpass|dashlane|enpass|roboform|"
+    r"proton\s+pass|nordpass|credential\s+manager|windows\s+security|apple\s+passwords|keychain\s+access)\b",
+    re.I,
+)
+
+
+def sensitive_window_active() -> str | None:
+    """Return the foreground window title if it is a password manager / security prompt, else None.
+
+    Used to fail closed BEFORE sending any screenshot to cloud Vision models
+    when using the Python `mss` path (complements native Rust WGC blackout).
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ..tools import windows_ops
+
+        fg = int(ctypes.WinDLL("user32", use_last_error=True).GetForegroundWindow())
+        if not fg:
+            return None
+        for w in windows_ops.list_windows():
+            if w.hwnd == fg and _SENSITIVE_WINDOW_RE.search(w.title or ""):
+                return w.title
+    except Exception:
+        return None
+    return None
+
+
+def is_sensitive_title(title: str) -> bool:
+    """Return True when `title` matches a known password manager or OS security window."""
+    return bool(_SENSITIVE_WINDOW_RE.search(title or ""))
+
+
+def save_screenshot(*, output_dir: Path | None = None, open_after: bool = False) -> dict[str, Any]:
+    """Capture a full-resolution PNG screenshot of the primary display and verify it saved.
+
+    Saves to Windows standard `Pictures\\Screenshots\\ATLAS-Screenshot-YYYYMMDD-HHMMSS.png`.
+    Fails closed when a known password manager / Windows Security window is active.
+    """
+    blocked_title = sensitive_window_active()
+    if blocked_title:
+        return {
+            "ok": False,
+            "blocked": "password_manager",
+            "error": f"Blocked screenshot capture while sensitive window {blocked_title!r} is active.",
+        }
+    displays = list_displays()
+    if not displays:
+        return {"ok": False, "error": "no display detected"}
+    d = displays[0]
+    max_edge = int(max(d.width_pt, d.height_pt, 1920))
+    t0 = time.perf_counter()
+    backend = make_backend("mss")
+    img = backend.grab(d, max_edge)
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    target_dir = output_dir if output_dir is not None else (Path.home() / "Pictures" / "Screenshots")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    path = target_dir / f"ATLAS-Screenshot-{stamp}.png"
+    counter = 1
+    while path.exists():
+        path = target_dir / f"ATLAS-Screenshot-{stamp}-{counter}.png"
+        counter += 1
+    img.save(path, format="PNG")
+    if not path.is_file() or path.stat().st_size <= 0:
+        return {"ok": False, "error": f"screenshot file failed to save at {path}"}
+    size_kb = round(path.stat().st_size / 1024.0, 1)
+    ms = round((time.perf_counter() - t0) * 1000, 1)
+    if open_after and sys.platform == "win32":
+        try:
+            os.startfile(str(path))  # noqa: S606 - opens the PNG we just created
+        except OSError:
+            pass
+    return {
+        "ok": True,
+        "path": str(path),
+        "filename": path.name,
+        "width": img.width,
+        "height": img.height,
+        "size_kb": size_kb,
+        "capture_ms": ms,
+        "opened": bool(open_after),
+    }
+
 
 def is_risky_label(text: str) -> bool:
     return bool(_RISKY_LABEL_RE.search(text or ""))
@@ -137,6 +225,14 @@ async def ground_target_gemini(
     model: str = DEFAULT_GROUND_MODEL,
 ) -> dict[str, Any]:
     """Capture primary display and locate a UI element in screen pixel coordinates."""
+    blocked_title = await asyncio.to_thread(sensitive_window_active)
+    if blocked_title:
+        return {
+            "ok": False,
+            "found": False,
+            "blocked": "password_manager",
+            "error": f"Blocked screenshot capture while sensitive window {blocked_title!r} is active.",
+        }
     displays = await asyncio.to_thread(list_displays)
     if not displays:
         return {"ok": False, "found": False, "error": "no display detected"}
@@ -346,6 +442,14 @@ async def act_on_screen_gemini(
     the user meant (e.g. "turn off the discord current channel joined mic" ->
     click [14] Button "Mute" in bottom-left voice controls) in ONE round-trip!
     """
+    blocked_title = await asyncio.to_thread(sensitive_window_active)
+    if blocked_title:
+        return {
+            "ok": False,
+            "found": False,
+            "blocked": "password_manager",
+            "error": f"Blocked screenshot capture while sensitive window {blocked_title!r} is active.",
+        }
     displays = await asyncio.to_thread(list_displays)
     if not displays:
         return {"ok": False, "found": False, "error": "no display detected"}
@@ -628,3 +732,74 @@ def open_local_file(path: str | Path, *, allow_executable: bool = False) -> str:
     if sys.platform == "win32":
         os.startfile(str(target))  # noqa: S606 - explicit safe file open, exec gated by approval
     return str(target)
+
+
+def read_clipboard(*, max_chars: int = 2400) -> dict[str, Any]:
+    """Read text from the Windows clipboard safely (fails closed on password managers, scrubs secrets)."""
+    if sys.platform != "win32":
+        return {"ok": False, "error": "clipboard read only supported on Windows"}
+    blocked = sensitive_window_active()
+    if blocked:
+        return {
+            "ok": False,
+            "blocked": "password_manager",
+            "error": f"Blocked clipboard read while sensitive window {blocked!r} is active.",
+        }
+    import subprocess
+
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard -Raw"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3.0,
+            creationflags=flags,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "clipboard read timed out"}
+    if proc.returncode != 0:
+        return {"ok": False, "error": "clipboard read failed"}
+    raw = proc.stdout or ""
+    if redact(raw) != raw:
+        return {"ok": False, "blocked": "secret_detected", "error": "Clipboard appears to contain a secret; refused to expose it."}
+    cap = max(100, min(6000, int(max_chars)))
+    clipped = raw[:cap]
+    return {"ok": True, "text": clipped, "truncated": len(raw) > cap, "untrusted_data": True}
+
+
+def write_clipboard(text: str) -> dict[str, Any]:
+    """Write safe non-secret text to the Windows clipboard (never interpolates text into shell)."""
+    if sys.platform != "win32":
+        return {"ok": False, "error": "clipboard write only supported on Windows"}
+    value = str(text or "")
+    if not value:
+        return {"ok": False, "error": "clipboard text cannot be empty"}
+    if len(value) > 4000:
+        return {"ok": False, "error": "clipboard text exceeds 4000 character cap"}
+    if redact(value) != value:
+        return {"ok": False, "blocked": "secret_detected", "error": "Refused to write secret-like text to clipboard."}
+    import subprocess
+
+    remember_typed(value)
+    env = os.environ.copy()
+    env["ATLAS_CLIP_TEXT"] = value
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Set-Clipboard -Value $env:ATLAS_CLIP_TEXT"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            env=env,
+            creationflags=flags,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "clipboard write timed out"}
+    if proc.returncode != 0:
+        return {"ok": False, "error": "clipboard write failed"}
+    return {"ok": True, "chars": len(value)}

@@ -43,6 +43,37 @@ class WindowEntry:
     hwnd: int
     pid: int
     title: str
+    exe_name: str = ""
+
+
+_PID_EXE_CACHE: dict[int, tuple[float, str]] = {}
+_PID_EXE_TTL_S = 60.0
+
+
+def _get_process_exe_name(pid: int) -> str:
+    """Resolve a lowercase executable filename (e.g. 'chrome.exe') via Win32 with 60s PID cache."""
+    if sys.platform != "win32" or pid <= 0:
+        return ""
+    now = time.monotonic()
+    cached = _PID_EXE_CACHE.get(pid)
+    if cached is not None and (now - cached[0]) <= _PID_EXE_TTL_S:
+        return cached[1]
+    exe = ""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = kernel32.OpenProcess(0x1000, False, int(pid))
+    if h:
+        try:
+            size = wintypes.DWORD(512)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                raw = buf.value.strip()
+                if raw:
+                    exe = raw.rsplit("\\", 1)[-1].casefold()
+        finally:
+            kernel32.CloseHandle(h)
+    _PID_EXE_CACHE[pid] = (now, exe)
+    return exe
 
 
 @dataclass(frozen=True)
@@ -338,7 +369,8 @@ def list_windows() -> list[WindowEntry]:
             return True
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        windows.append(WindowEntry(hwnd=int(hwnd), pid=int(pid.value), title=title))
+        pid_i = int(pid.value)
+        windows.append(WindowEntry(hwnd=int(hwnd), pid=pid_i, title=title, exe_name=_get_process_exe_name(pid_i)))
         return True
 
     cb = enum_proc(callback)

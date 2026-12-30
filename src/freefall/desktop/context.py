@@ -78,6 +78,7 @@ class DesktopContext:
     windows: tuple[WindowEntry, ...]
     media_windows: tuple[WindowEntry, ...]
     recent_target: RecentTarget | None
+    active_exe: str = ""
 
     @property
     def is_browser_active(self) -> bool:
@@ -94,12 +95,16 @@ class DesktopContext:
         """Compact untrusted-safe context summary for LLM system prompt injection."""
         parts: list[str] = []
         if self.foreground_title:
-            parts.append(f"Active window: {self.foreground_title[:80]}")
+            exe_tag = f" [exe={self.active_exe}]" if self.active_exe else ""
+            parts.append(f"Active window: {self.foreground_title[:80]}{exe_tag}")
         if self.browser is not None:
             parts.append(f"Browser: {self.browser.browser} | Site: {self.browser.site or 'web'} | Tab: {self.browser.tab_title[:70]}")
         if self.recent_target is not None:
             parts.append(f"Last target: {self.recent_target.kind}={self.recent_target.label[:60]}")
-        titles = [w.title[:45] for w in self.windows][:max_windows]
+        titles = [
+            f"{w.title[:40]} ({w.exe_name})" if w.exe_name else w.title[:45]
+            for w in self.windows[:max_windows]
+        ]
         if titles:
             parts.append("Open windows: " + " | ".join(titles))
         return "\n".join(parts)
@@ -129,11 +134,33 @@ def parse_browser_title(title: str, hwnd: int = 0) -> BrowserContext | None:
     return None
 
 
-def infer_app_name(title: str) -> str:
-    """Infer a concise human-readable app name from a top-level window title."""
+_EXE_APP_NAMES: dict[str, str] = {
+    "chrome.exe": "chrome",
+    "firefox.exe": "firefox",
+    "msedge.exe": "edge",
+    "brave.exe": "brave",
+    "discord.exe": "discord",
+    "code.exe": "visual studio code",
+    "antigravity.exe": "antigravity ide",
+    "antigravity ide.exe": "antigravity ide",
+    "explorer.exe": "file explorer",
+    "notepad.exe": "notepad",
+    "spotify.exe": "spotify",
+    "vlc.exe": "vlc",
+    "whatsapp.exe": "whatsapp",
+    "obs64.exe": "obs",
+    "slack.exe": "slack",
+}
+
+
+def infer_app_name(title: str, exe_name: str = "") -> str:
+    """Infer a canonical app name, trusting process `exe_name` ahead of window titles."""
+    exe = (exe_name or "").strip().casefold()
+    if exe in _EXE_APP_NAMES:
+        return _EXE_APP_NAMES[exe]
     raw = (title or "").strip()
     if not raw:
-        return ""
+        return exe[:-4] if exe.endswith(".exe") else exe
     b = parse_browser_title(raw)
     if b is not None:
         return b.browser
@@ -141,6 +168,8 @@ def infer_app_name(title: str) -> str:
     for known in ("antigravity ide", "visual studio code", "whatsapp", "notepad", "file explorer", "spotify", "vlc"):
         if known in low:
             return known
+    if exe.endswith(".exe"):
+        return exe[:-4]
     if " - " in raw:
         return raw.rsplit(" - ", 1)[-1].strip().casefold()
     return raw.casefold()[:40]
@@ -205,8 +234,9 @@ class ContextEngine:
         fg_hwnd = self._foreground_hwnd_fn()
         fg_win = next((w for w in wins if w.hwnd == fg_hwnd), None)
         fg_title = fg_win.title if fg_win is not None else ""
+        fg_exe = (fg_win.exe_name if fg_win is not None else "").casefold()
         browser = parse_browser_title(fg_title, hwnd=fg_hwnd) if fg_title else None
-        active_app = infer_app_name(fg_title)
+        active_app = infer_app_name(fg_title, exe_name=fg_exe)
 
         media_wins: list[WindowEntry] = []
         for w in wins:
@@ -224,6 +254,7 @@ class ContextEngine:
             windows=wins,
             media_windows=tuple(media_wins),
             recent_target=self.get_recent_target(now=now),
+            active_exe=fg_exe,
         )
         self._cache = ctx
         return ctx

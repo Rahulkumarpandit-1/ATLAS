@@ -294,7 +294,7 @@ def test_say_atlas_while_thinking_interrupts_active_task(tmp_path, monkeypatch):
     )
     svc.set_overlay_listener(lambda s, t, force=False: events.append((s, t, force)))
 
-    async def fake_transcribe(pcm, rate, prompt=None):
+    async def fake_transcribe(pcm, rate, prompt=None, **kwargs):
         return "ATLAS", "fake:ATLAS", 10.0
 
     monkeypatch.setattr(svc, "_transcribe_with_fallback", fake_transcribe)
@@ -306,3 +306,96 @@ def test_say_atlas_while_thinking_interrupts_active_task(tmp_path, monkeypatch):
         assert any(s == "listening" and force is True for s, _t, force in events)
     finally:
         svc.close()
+
+
+def test_direct_screen_action_skips_groq_and_verifies_discord_mic(tmp_path, monkeypatch):
+    from freefall.desktop import computer_use, uia_fast
+    from freefall.desktop.service import _DIRECT_SCREEN_ACTION_RE
+
+    # Multi-step dialogs stay on AgentCore (NOT hijacked by single-click fast path).
+    assert _DIRECT_SCREEN_ACTION_RE.match("share the entire screen") is None
+    assert _DIRECT_SCREEN_ACTION_RE.match("turn off the discord current channel joined mic") is not None
+
+    discord_win = WindowEntry(hwnd=77, pid=1, title="Admin board | CollectiveX - Discord")
+    chrome_win = WindowEntry(hwnd=10, pid=2, title="YouTube - Google Chrome")
+    eng = _make_engine([discord_win, chrome_win], fg_hwnd=10)
+
+    switched = []
+    clicks = []
+    states = iter(
+        [
+            {"ok": True, "found": True, "label": "Mute", "control": "Button", "toggle": "Off", "selected": None},
+            {"ok": True, "found": True, "label": "Unmute", "control": "Button", "toggle": "On", "selected": None},
+        ]
+    )
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-gem")
+    monkeypatch.setattr(windows_ops, "switch_window", lambda title="", hwnd=0: (switched.append(hwnd) or discord_win))
+    monkeypatch.setattr(
+        uia_fast,
+        "dump_ui_elements",
+        lambda hwnd=0, max_elements=75, timeout_s=4.5: {
+            "ok": True,
+            "window_title": discord_win.title,
+            "elements": [{"id": 35, "control": "Button", "label": "Mute", "x": 280.0, "y": 1033.0, "toggle": "Off", "selected": None}],
+        },
+    )
+
+    async def fake_act(goal, api_key, *, elements_text="", model=""):
+        assert "discord" in goal.casefold()
+        assert '[35] Button "Mute"' in elements_text
+        return {
+            "ok": True,
+            "found": True,
+            "element_id": 35,
+            "action": "click",
+            "x": 10.0,
+            "y": 10.0,
+            "label": "Mute",
+            "confidence": 0.98,
+            "risky": False,
+            "vision_ms": 420.0,
+        }
+
+    monkeypatch.setattr(computer_use, "act_on_screen_gemini", fake_act)
+    monkeypatch.setattr(uia_fast, "element_state_at", lambda x, y, timeout_s=2.0: next(states))
+    monkeypatch.setattr(computer_use, "capture_region_gray", lambda x, y, radius=90: object())
+    monkeypatch.setattr(computer_use, "click_at", lambda x, y, **kw: (clicks.append((x, y)) or {"ok": True}))
+    monkeypatch.setattr(computer_use, "verify_region_changed", lambda before, x, y, **kw: (True, 15.0))
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="off",
+        tts_spec="off",
+        use_credentials_vault=False,
+        context_engine=eng,
+    )
+    svc.allow_desktop_control = True
+    # Fail if Groq text planner were called!
+    svc.agent._groq_chat_fn = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Groq should be skipped!"))
+    try:
+        res = asyncio.run(svc.submit_command("turn off the discord current channel joined mic"))
+        assert res["task"]["state"] == "COMPLETED"
+        assert switched == [77]
+        assert clicks == [(280.0, 1033.0)]
+        assert "Mute" in res["reply"] and "Unmute" in res["reply"]
+    finally:
+        svc.close()
+
+    # With Control OFF, emits control_off pill without invoking Vision.
+    svc2 = DesktopService(
+        memory_path=tmp_path / "memory2.sqlite",
+        pairing_path=tmp_path / "pairing2.sqlite",
+        stt_spec="off",
+        tts_spec="off",
+        use_credentials_vault=False,
+        context_engine=eng,
+    )
+    events = []
+    svc2.set_overlay_listener(lambda s, t, force=False: events.append(s))
+    try:
+        res2 = asyncio.run(svc2.submit_command("turn off the discord current channel joined mic"))
+        assert "Desktop Control" in res2["reply"]
+        assert "control_off" in events
+    finally:
+        svc2.close()

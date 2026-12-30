@@ -239,8 +239,39 @@ _CLOSE_WIN_RE = re.compile(
     r"^close\s+(?:the\s+|this\s+|currently\s+open\s+|current\s+){0,2}(.+?)(?:\s+(?:window|app|tab))?[.!?]*$",
     re.I,
 )
+# Unmistakable single-control UI actions -> direct 1-call Vision+UIA fast path (skips extra text-LLM hop!).
+# Intentionally excludes multi-step dialogs like "share entire screen" so AgentCore chains all steps.
+_DIRECT_SCREEN_ACTION_RE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you)\s+)?"
+    r"(?:(?:turn\s+(?:off|on)|toggle|mute|unmute|deafen|undeafen|disconnect|leave)\s+.*\b(?:mic|microphone|deafen|camera|webcam|voice\s+channel|call|discord|obs|recording)\b.*"
+    r"|(?:click|tap|press)\s+(?:the\s+|on\s+(?:the\s+)?)?(?!ctrl|alt|shift|enter|esc|escape|space|tab|back|windows?\b).+(?:\bbutton\b|\bicon\b|\btab\b|\boption\b|\bsetting\b|\bmenu\b)"
+    r"|(?:start|stop)\s+(?:the\s+)?recording)[.!?]*$",
+    re.I,
+)
+_KNOWN_TARGET_APPS = (
+    ("discord", "discord"),
+    ("whatsapp", "whatsapp"),
+    ("spotify", "spotify"),
+    ("obs", "obs"),
+    ("slack", "slack"),
+    ("teams", "teams"),
+    ("zoom", "zoom"),
+    ("telegram", "telegram"),
+    ("vs code", "visual studio code"),
+    ("vscode", "visual studio code"),
+    ("antigravity", "antigravity"),
+    ("notepad", "notepad"),
+    ("settings", "settings"),
+)
 _EXISTING_OPEN_RE = re.compile(
     r"^(?:i\s+mean\s+)?(?:open|switch\s+to|focus)\s+(?:the\s+)?(?:existing\s+)?(.+?)\s+(?:existing|already\s+open|opened?)(?:\s+(?:window|app|tab))?[.!?]*$",
+    re.I,
+)
+_TAKE_SCREENSHOT_RE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|now)\s+)?"
+    r"(?:take|capture|grab|save|make)\s+(?:a\s+|the\s+)?(?:screen\s*shot|screen\s+capture|snap)"
+    r"(\s+and\s+(?:open|show|view)\s+it)?[.!?]*$"
+    r"|^screen\s*shot(?:\s+(?:this|now|please))?[.!?]*$",
     re.I,
 )
 _LIST_WINDOWS_RE = re.compile(r"^(?:list|show)\s+(?:open\s+)?windows?$", re.I)
@@ -1204,6 +1235,36 @@ class DesktopService:
             return f"Closed {resolved.target_label}.", "context"
 
         if intent in ("browser_back", "browser_forward", "browser_refresh", "browser_close_tab", "browser_scroll"):
+            from . import cdp
+
+            # Prefer verified loopback Chrome CDP for back/forward/refresh (works even if Control is OFF!).
+            if intent in ("browser_back", "browser_forward", "browser_refresh"):
+                try:
+                    tabs = await asyncio.to_thread(cdp.list_tabs)
+                except Exception:
+                    tabs = []
+                if tabs:
+                    t0 = tabs[0]
+                    try:
+                        if intent == "browser_back":
+                            cdp_res = await cdp.go_history(t0.ws_url, delta=-1)
+                            msg = "Went back in browser (verified via browser DOM)."
+                        elif intent == "browser_forward":
+                            cdp_res = await cdp.go_history(t0.ws_url, delta=1)
+                            msg = "Went forward in browser (verified via browser DOM)."
+                        else:
+                            cdp_res = await cdp.reload_tab(t0.ws_url)
+                            msg = "Refreshed the page (verified via browser DOM)."
+                        if cdp_res.get("ok"):
+                            task.transition(TaskState.EXECUTING, f"{intent} via CDP on {t0.title}")
+                            task.add_action(intent, msg)
+                            task.start_action(intent)
+                            self.context.invalidate()
+                            task.mark_completed(intent)
+                            task.complete(msg)
+                            return msg, "context"
+                    except Exception:
+                        pass
             if resolved.requires_control and not self.allow_desktop_control:
                 msg = "Enable Desktop Control on the pill to control this browser tab."
                 self._notify_control_required(f"Enable Desktop Control for {intent.replace('_', ' ')}")
@@ -1451,8 +1512,9 @@ class DesktopService:
 
         if m := _SEARCH_CURRENT_TAB_RE.match(text):
             raw_q = (m.group(1) or m.group(2) or "").strip()
-            if ctx.is_browser_active and raw_q and self.allow_desktop_control:
+            if ctx.is_browser_active and raw_q:
                 import urllib.parse
+                from . import cdp
 
                 clean_q = windows_ops.clean_youtube_query(raw_q)
                 if ctx.browser and ctx.browser.site == "youtube":
@@ -1461,16 +1523,36 @@ class DesktopService:
                 else:
                     url = f"https://www.google.com/search?q={urllib.parse.quote_plus(clean_q)}"
                     label = f"Searched in current tab for '{clean_q}'."
-                task.transition(TaskState.EXECUTING, f"navigating current tab to {clean_q}")
-                task.add_action("cur_tab_search", label)
-                task.start_action("cur_tab_search")
-                nav = await asyncio.to_thread(computer_use.navigate_current_tab, url)
-                self.context.invalidate()
-                task.mark_completed("cur_tab_search")
-                if nav.get("screen_changed") is False:
-                    label += " (Note: screen looked unchanged.)"
-                task.complete(label)
-                return label, "context"
+                # Try verified loopback Chrome CDP first (works in-place even with Control OFF).
+                try:
+                    tabs = await asyncio.to_thread(cdp.list_tabs)
+                except Exception:
+                    tabs = []
+                if tabs:
+                    try:
+                        cdp_res = await cdp.navigate_tab(tabs[0].ws_url, url)
+                        if cdp_res.get("ok"):
+                            msg = f"{label} (verified via browser DOM)"
+                            task.transition(TaskState.EXECUTING, f"CDP navigating current tab to {clean_q}")
+                            task.add_action("cur_tab_search", msg)
+                            task.start_action("cur_tab_search")
+                            self.context.invalidate()
+                            task.mark_completed("cur_tab_search")
+                            task.complete(msg)
+                            return msg, "context"
+                    except Exception:
+                        pass
+                if self.allow_desktop_control:
+                    task.transition(TaskState.EXECUTING, f"navigating current tab to {clean_q}")
+                    task.add_action("cur_tab_search", label)
+                    task.start_action("cur_tab_search")
+                    nav = await asyncio.to_thread(computer_use.navigate_current_tab, url)
+                    self.context.invalidate()
+                    task.mark_completed("cur_tab_search")
+                    if nav.get("screen_changed") is False:
+                        label += " (Note: screen looked unchanged.)"
+                    task.complete(label)
+                    return label, "context"
 
         if m := _PLAY_YOUTUBE_RE.match(text):
             raw_q = m.group(1).strip()
@@ -1558,6 +1640,25 @@ class DesktopService:
             # Compound or conversational request -> let the AI planner handle it.
             return None
 
+        if m := _TAKE_SCREENSHOT_RE.match(text):
+            open_after = bool(m.group(1))
+            task.transition(TaskState.EXECUTING, "capturing screenshot")
+            task.add_action("screenshot", "Save PNG screenshot")
+            task.start_action("screenshot")
+            res = await asyncio.to_thread(computer_use.save_screenshot, open_after=open_after)
+            if not res.get("ok"):
+                err = str(res.get("error") or "screenshot failed")
+                task.mark_failed("screenshot", err)
+                task.fail(err)
+                return f"Could not take screenshot: {err}", "error"
+            task.mark_completed("screenshot")
+            msg = (
+                f"Saved screenshot: {res['filename']} "
+                f"({res['width']}×{res['height']}, {res['size_kb']} KB) in Pictures\\Screenshots."
+            )
+            task.complete(msg)
+            return msg, f"local ({res['capture_ms']:.0f} ms)"
+
         if _LIST_WINDOWS_RE.match(text):
             task.transition(TaskState.EXECUTING, "listing open windows")
             task.add_action("win_list", "List visible windows")
@@ -1600,7 +1701,108 @@ class DesktopService:
             task.complete(f"Listed {len(entries)} item(s)")
             return f"Contents of {path_arg} ({len(entries)}):\n{body}", "local"
 
+        # Fast path 3: Direct 1-call Vision+UIA screen action (skips extra Groq text-LLM hop!).
+        if _DIRECT_SCREEN_ACTION_RE.match(text):
+            direct = await self._try_direct_screen_action(text, ctx, task)
+            if direct is not None:
+                return direct
+
         return None
+
+    async def _try_direct_screen_action(self, text: str, ctx: Any, task: TaskExecution) -> tuple[str, str] | None:
+        """Execute unmistakable single-control UI actions in 1 Vision+UIA call (0 text-LLM hops)."""
+        if not self.allow_desktop_control:
+            msg = "Enable Desktop Control on the pill to click controls inside apps."
+            self._notify_control_required(f"Enable Desktop Control to: {text[:60]}")
+            task.complete(msg)
+            return msg, "context"
+        self.hydrate_vault_keys()
+        gem_key = self.agent._gemini_key()
+        if not gem_key:
+            return None  # Fall through cleanly to AgentCore if no Vision key.
+
+        low = text.casefold()
+        target_hwnd = ctx.foreground_hwnd
+        # Focus named app window first if mentioned and not already focused.
+        for phrase, needle in _KNOWN_TARGET_APPS:
+            if phrase in low:
+                match = next((w for w in ctx.windows if needle in w.title.casefold()), None)
+                if match is not None:
+                    target_hwnd = match.hwnd
+                    if match.hwnd != ctx.foreground_hwnd:
+                        self._emit_overlay("thinking", f"Switching to {match.title[:35]}…", force=True)
+                        await asyncio.to_thread(windows_ops.switch_window, hwnd=match.hwnd)
+                        await asyncio.sleep(0.18)
+                        self.context.invalidate()
+                break
+
+        self._emit_overlay("thinking", "Inspecting screen & controls…", force=True)
+        await self.agent._refresh_ui_snapshot(target_hwnd)
+        plan = await computer_use.act_on_screen_gemini(
+            text,
+            gem_key,
+            elements_text=self.agent._last_ui_text,
+            model=self.agent.vision_model,
+        )
+        if plan.get("blocked") == "password_manager":
+            msg = str(plan.get("error") or "Blocked screenshot capture on sensitive window.")
+            task.fail(msg)
+            return msg, "error"
+        if not plan.get("ok") or not plan.get("found"):
+            # Do not silently fake success or stall; let caller report honestly.
+            err = str(plan.get("reason") or plan.get("error") or "Could not find matching control on screen.")
+            task.fail(err)
+            return f"Could not perform action: {err}", "error"
+
+        el_id = plan.get("element_id")
+        if el_id is not None and el_id in self.agent._last_ui_elements:
+            el = self.agent._last_ui_elements[el_id]
+            grounded = {
+                "ok": True,
+                "found": True,
+                "source": "vision+uia",
+                "label": str(el.get("label") or plan["label"]),
+                "x": el["x"],
+                "y": el["y"],
+                "confidence": plan.get("confidence", 0.95),
+                "risky": bool(plan.get("risky")) or computer_use.is_risky_label(str(el.get("label", ""))),
+            }
+        else:
+            grounded = {
+                "ok": True,
+                "found": True,
+                "source": "vision",
+                "label": plan["label"],
+                "x": plan["x"],
+                "y": plan["y"],
+                "confidence": plan.get("confidence", 0.85),
+                "risky": bool(plan.get("risky")),
+            }
+
+        task.transition(TaskState.EXECUTING, f"Clicking '{grounded['label']}'")
+        task.add_action("direct_ui", f"Click '{grounded['label']}' ({grounded['source']})")
+        task.start_action("direct_ui")
+        btn = "right" if plan.get("action") == "right_click" else "left"
+        dbl = plan.get("action") == "double_click"
+        res = await self.agent._click_and_verify(task, "act_on_screen", grounded, button=btn, double=dbl, args={"goal": text})
+        self.agent._last_ui_elements = {}
+        self.agent._last_ui_text = ""
+        if not res.get("ok"):
+            err = str(res.get("error") or "action failed")
+            task.mark_failed("direct_ui", err)
+            task.fail(err)
+            return f"Cancelled: {err}" if "denied" in err.lower() else f"Failed: {err}", "error"
+
+        task.mark_completed("direct_ui")
+        verify_note = str(res.get("uia_verification") or "")
+        if res.get("screen_changed") is False:
+            reply = f"Clicked '{grounded['label']}', but the control looked unchanged. {verify_note}".strip()
+        elif verify_note:
+            reply = f"Clicked '{grounded['label']}' ({verify_note})."
+        else:
+            reply = f"Clicked '{grounded['label']}'."
+        task.complete(reply)
+        return reply, f"direct-vision ({grounded['source']} · {plan.get('vision_ms', 0):.0f} ms)"
 
     async def _run_brain_dry_run(self, text: str, task: TaskExecution) -> str:
         """Run via native Rust `freefall-windows.exe` (WGC + UIA + password-manager

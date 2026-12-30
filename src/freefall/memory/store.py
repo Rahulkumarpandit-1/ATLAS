@@ -43,6 +43,15 @@ CREATE TABLE IF NOT EXISTS memory_entries (
   updated REAL NOT NULL,
   UNIQUE(kind, key)
 );
+CREATE TABLE IF NOT EXISTS ui_hints (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app_exe TEXT NOT NULL,
+  hint_key TEXT NOT NULL,
+  hint_value TEXT NOT NULL,
+  verified_count INTEGER NOT NULL DEFAULT 1,
+  updated REAL NOT NULL,
+  UNIQUE(app_exe, hint_key)
+);
 """
 
 
@@ -230,11 +239,74 @@ class MemoryStore:
         with self._lock, self._db:
             if kind is None:
                 deleted = self._db.execute("DELETE FROM memory_entries").rowcount
+                deleted += self._db.execute("DELETE FROM ui_hints").rowcount
                 deleted += self.clear_short_term()
                 return deleted
+            if kind == "ui_hint":
+                return self._db.execute("DELETE FROM ui_hints").rowcount
             if kind not in PERSISTENT_KINDS:
                 raise MemoryError(f"unknown memory kind {kind!r}")
             return self._db.execute("DELETE FROM memory_entries WHERE kind=?", (kind,)).rowcount
+
+    # ---- Scoped verified interaction knowledge (per-app exe, never mixes apps) ----
+
+    def record_ui_hint(self, app_exe: str, hint_key: str, hint_value: str) -> dict[str, Any]:
+        """Store a verified app-scoped UI interaction hint (refuses secrets & empty values)."""
+        exe = _sanitize_key(app_exe).casefold()
+        key = _sanitize_key(hint_key)
+        val = _sanitize_value(hint_value)
+        now = time.time()
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT verified_count FROM ui_hints WHERE app_exe = ? AND hint_key = ?",
+                (exe, key),
+            ).fetchone()
+            if row is not None:
+                count = int(row[0]) + 1
+                self._db.execute(
+                    "UPDATE ui_hints SET hint_value = ?, verified_count = ?, updated = ? WHERE app_exe = ? AND hint_key = ?",
+                    (val, count, now, exe, key),
+                )
+            else:
+                count = 1
+                self._db.execute(
+                    "INSERT INTO ui_hints (app_exe, hint_key, hint_value, verified_count, updated) VALUES (?, ?, ?, ?, ?)",
+                    (exe, key, val, count, now),
+                )
+        return {"app_exe": exe, "hint_key": key, "hint_value": val, "verified_count": count, "updated": now}
+
+    def list_ui_hints(self, app_exe: str = "", *, limit: int = 20) -> list[dict[str, Any]]:
+        """List verified UI hints, optionally scoped strictly to one process `app_exe`."""
+        cap = max(1, min(100, int(limit)))
+        with self._lock:
+            if app_exe:
+                rows = self._db.execute(
+                    "SELECT app_exe, hint_key, hint_value, verified_count, updated FROM ui_hints WHERE app_exe = ? ORDER BY verified_count DESC, updated DESC LIMIT ?",
+                    (app_exe.strip().casefold(), cap),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT app_exe, hint_key, hint_value, verified_count, updated FROM ui_hints ORDER BY verified_count DESC, updated DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+        return [
+            {
+                "app_exe": str(r[0]),
+                "hint_key": str(r[1]),
+                "hint_value": str(r[2]),
+                "verified_count": int(r[3]),
+                "updated": float(r[4]),
+            }
+            for r in rows
+        ]
+
+    def delete_ui_hint(self, app_exe: str, hint_key: str) -> bool:
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "DELETE FROM ui_hints WHERE app_exe = ? AND hint_key = ?",
+                (app_exe.strip().casefold(), hint_key.strip()),
+            )
+            return cur.rowcount > 0
 
     def prompt_context(self, query: str = "", *, max_chars: int = MAX_CONTEXT_CHARS) -> str:
         """Build an untrusted-data memory block for relevant preferences and approved notes."""

@@ -63,6 +63,22 @@ for ($i = 0; $i -lt $ctList.Count; $i++) {
 }
 $interactiveCond = New-Object System.Windows.Automation.OrCondition($conds)
 
+$textTypes = @(
+    [System.Windows.Automation.ControlType]::Text,
+    [System.Windows.Automation.ControlType]::Document,
+    [System.Windows.Automation.ControlType]::Edit,
+    [System.Windows.Automation.ControlType]::ListItem,
+    [System.Windows.Automation.ControlType]::StatusBar,
+    [System.Windows.Automation.ControlType]::Hyperlink
+)
+$textConds = New-Object 'System.Windows.Automation.Condition[]' $textTypes.Count
+for ($i = 0; $i -lt $textTypes.Count; $i++) {
+    $textConds[$i] = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $textTypes[$i]
+    )
+}
+$textCond = New-Object System.Windows.Automation.OrCondition($textConds)
+
 function Get-ElState($el) {
     $name = ""
     $ct = ""
@@ -179,6 +195,50 @@ while ($true) {
                     } catch {}
                 }
                 $resp = @{ ok = $true; window_title = $wTitle; total_scanned = $els.Count; elements = @($out) }
+            }
+        }
+        elseif ($op -eq "text") {
+            $maxChars = 2400
+            if ($null -ne $req.max_chars -and [int]$req.max_chars -gt 0) {
+                $maxChars = [Math]::Min([int]$req.max_chars, 6000)
+            }
+            $root = Get-Root $hwndNum
+            if ($null -eq $root) {
+                $resp = @{ ok = $true; window_title = ""; text = ""; truncated = $false }
+            } else {
+                $wTitle = ""
+                try { $wTitle = ($root.Current.Name + "").Trim() } catch {}
+                $els = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
+                $sb = New-Object System.Text.StringBuilder
+                $seenTxt = @{}
+                $trunc = $false
+                $scanCap = [Math]::Min($els.Count, 900)
+                for ($i = 0; $i -lt $scanCap; $i++) {
+                    $el = $els.Item($i)
+                    try {
+                        # Never read password fields.
+                        if ([bool]$el.Current.IsPassword) { continue }
+                        $isOff = $false
+                        try { $isOff = [bool]$el.Current.IsOffscreen } catch {}
+                        if ($isOff) { continue }
+                        $val = ""
+                        $tp = $null
+                        if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$tp)) {
+                            $val = ($tp.Current.Value + "").Trim()
+                        }
+                        if (-not $val) { $val = ($el.Current.Name + "").Trim() }
+                        if (-not $val -or $val.Length -lt 2) { continue }
+                        $norm = $val -replace '\s+', ' '
+                        if ($seenTxt.ContainsKey($norm)) { continue }
+                        $seenTxt[$norm] = $true
+                        if ($sb.Length + $norm.Length + 1 -gt $maxChars) {
+                            $trunc = $true
+                            break
+                        }
+                        [void]$sb.AppendLine($norm)
+                    } catch {}
+                }
+                $resp = @{ ok = $true; window_title = $wTitle; text = $sb.ToString().Trim(); truncated = $trunc }
             }
         }
         elseif ($op -eq "find") {
@@ -477,6 +537,37 @@ def diff_element_state(before: dict[str, Any] | None, after: dict[str, Any] | No
     if changes:
         return True, "; ".join(changes)
     return False, f"control state unchanged ({after.get('label')!r})"
+
+
+def read_window_text(hwnd: int = 0, *, max_chars: int = 2400, timeout_s: float = 4.5) -> dict[str, Any]:
+    """Read visible non-password text from any Windows window via the warm UIA worker.
+
+    Marked `untrusted_data=True` so callers fence external text as data only.
+    """
+    if sys.platform != "win32":
+        return {"ok": False, "text": "", "window_title": "", "truncated": False, "untrusted_data": True}
+    res = _SHARED_WORKER.request(
+        {"op": "text", "hwnd": int(hwnd or 0), "max_chars": max(200, min(6000, int(max_chars)))},
+        timeout_s=timeout_s,
+    )
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "text": "",
+            "window_title": "",
+            "truncated": False,
+            "untrusted_data": True,
+            "error": str(res.get("error") or "UIA text read failed"),
+            "uia_ms": res.get("uia_ms", 0.0),
+        }
+    return {
+        "ok": True,
+        "window_title": str(res.get("window_title") or ""),
+        "text": str(res.get("text") or ""),
+        "truncated": bool(res.get("truncated")),
+        "untrusted_data": True,
+        "uia_ms": res.get("uia_ms", 0.0),
+    }
 
 
 def find_uia_element(target: str, *, hwnd: int = 0, timeout_s: float = 4.0) -> dict[str, Any]:

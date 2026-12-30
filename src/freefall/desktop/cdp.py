@@ -160,6 +160,35 @@ async def extract_page_text(ws_url: str, *, max_chars: int = 2400) -> dict[str, 
     return val
 
 
+async def navigate_tab(ws_url: str, url: str) -> dict[str, Any]:
+    """Navigate an existing Chrome tab in-place via loopback CDP (strictly http/https only)."""
+    import urllib.parse
+
+    parsed = urllib.parse.urlsplit((url or "").strip())
+    if parsed.scheme not in ("https", "http") or not parsed.netloc:
+        raise ValueError(f"refusing unsafe URL scheme: {url!r}")
+    safe_url = parsed.geturl()
+    safe_lit = json.dumps(safe_url)
+    js = f"""(() => {{ location.assign({safe_lit}); return {{ok: true, url: {safe_lit}}}; }})()"""
+    val = await eval_js(ws_url, js)
+    return val if isinstance(val, dict) else {"ok": False, "error": "navigate failed"}
+
+
+async def go_history(ws_url: str, *, delta: int) -> dict[str, Any]:
+    """Go back (`delta=-1`) or forward (`delta=1`) inside an existing tab via loopback CDP."""
+    step = -1 if int(delta) < 0 else 1
+    js = f"""(() => {{ history.go({step}); return {{ok: true, delta: {step}, url: String(location.href || '')}}; }})()"""
+    val = await eval_js(ws_url, js)
+    return val if isinstance(val, dict) else {"ok": False, "error": "history navigation failed"}
+
+
+async def reload_tab(ws_url: str) -> dict[str, Any]:
+    """Reload the active tab via loopback CDP."""
+    js = """(() => { location.reload(); return {ok: true, url: String(location.href || '')}; })()"""
+    val = await eval_js(ws_url, js)
+    return val if isinstance(val, dict) else {"ok": False, "error": "reload failed"}
+
+
 def launch_chrome_cdp(*, url: str = "http://127.0.0.1:8788/", port: int = CDP_PORT) -> dict[str, Any]:
     """Launch Chrome bound strictly to 127.0.0.1 CDP with a dedicated ATLAS profile."""
     if sys.platform != "win32":

@@ -226,3 +226,67 @@ def test_click_element_id_reports_unchanged_when_nothing_happened(monkeypatch):
         assert res["region_changed"] is False
     finally:
         mem.close()
+
+
+def test_password_manager_blackout_blocks_all_cloud_captures(monkeypatch):
+    from freefall.desktop.agent import describe_screen_gemini
+
+    assert computer_use.is_sensitive_title("1Password — Personal Vault") is True
+    assert computer_use.is_sensitive_title("Bitwarden") is True
+    assert computer_use.is_sensitive_title("KeePassXC") is True
+    assert computer_use.is_sensitive_title("Credential Manager") is True
+    assert computer_use.is_sensitive_title("Windows Security") is True
+    assert computer_use.is_sensitive_title("Admin board | CollectiveX - Discord") is False
+    assert computer_use.is_sensitive_title("Google Chrome") is False
+
+    monkeypatch.setattr(computer_use, "sensitive_window_active", lambda: "Bitwarden — Unlocked Vault")
+    monkeypatch.setattr(computer_use, "make_backend", lambda name: (_ for _ in ()).throw(AssertionError("mss must NOT run!")))
+
+    r1 = asyncio.run(describe_screen_gemini("what is on screen?", "dummy-key"))
+    r2 = asyncio.run(computer_use.ground_target_gemini("login button", "dummy-key"))
+    r3 = asyncio.run(computer_use.act_on_screen_gemini("click submit", "dummy-key"))
+    for r in (r1, r2, r3):
+        assert r["ok"] is False
+        assert r.get("blocked") == "password_manager"
+        assert "Bitwarden" in r["error"]
+
+
+def test_save_screenshot_saves_png_and_respects_blackout(tmp_path, monkeypatch):
+    from pathlib import Path
+    from PIL import Image
+    from freefall.desktop.service import DesktopService
+
+    # 1. Blackout blocks saving PNG when password manager is active.
+    monkeypatch.setattr(computer_use, "sensitive_window_active", lambda: "1Password")
+    blocked = computer_use.save_screenshot(output_dir=tmp_path)
+    assert blocked["ok"] is False
+    assert blocked["blocked"] == "password_manager"
+    assert list(tmp_path.glob("*.png")) == []
+
+    # 2. Normal capture writes a real non-empty PNG and fast path completes it.
+    class _FakeBackend:
+        def grab(self, display, max_edge):
+            return Image.new("RGB", (1920, 1080), color=(24, 30, 40))
+
+    monkeypatch.setattr(computer_use, "sensitive_window_active", lambda: None)
+    monkeypatch.setattr(computer_use, "make_backend", lambda name: _FakeBackend())
+    saved = computer_use.save_screenshot(output_dir=tmp_path)
+    assert saved["ok"] is True
+    assert Path(saved["path"]).is_file()
+    assert Path(saved["path"]).stat().st_size > 0
+    assert saved["width"] == 1920 and saved["height"] == 1080
+
+    monkeypatch.setattr(computer_use, "save_screenshot", lambda open_after=False: {**saved, "opened": open_after})
+    svc = DesktopService(
+        memory_path=tmp_path / "m.sqlite",
+        pairing_path=tmp_path / "p.sqlite",
+        stt_spec="off",
+        tts_spec="off",
+        use_credentials_vault=False,
+    )
+    try:
+        r = asyncio.run(svc.submit_command("take a screenshot"))
+        assert r["task"]["state"] == "COMPLETED"
+        assert "Saved screenshot:" in r["reply"]
+    finally:
+        svc.close()
