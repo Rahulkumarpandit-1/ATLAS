@@ -629,6 +629,30 @@
     });
   }
 
+  if ($("liveVoiceBtn")) {
+    let liveActive = false;
+    $("liveVoiceBtn").addEventListener("click", async () => {
+      try {
+        if (!liveActive) {
+          const res = await api("/api/voice/live/start", { method: "POST" });
+          if (res.live) {
+            liveActive = true;
+            $("liveVoiceBtn").textContent = "Stop Live Voice";
+            $("liveHint").textContent = `Live Voice ACTIVE (${res.model}) — speak naturally with instant barge-in.`;
+          }
+        } else {
+          await api("/api/voice/live/stop", { method: "POST" });
+          liveActive = false;
+          $("liveVoiceBtn").textContent = "Start Live Voice (Gemini 4)";
+          $("liveHint").textContent = "Live Voice stopped.";
+        }
+        loadStatus();
+      } catch (err) {
+        showError(err.message);
+      }
+    });
+  }
+
   // Boot
   Promise.all([loadStatus(), loadMessages(), loadTasks(), refreshCdpStatus()]);
 })();

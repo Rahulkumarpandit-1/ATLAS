@@ -224,6 +224,17 @@ def create_app(
     async def api_voice_handsfree_stop(_request: Request) -> JSONResponse:
         return JSONResponse(svc.stop_handsfree())
 
+    async def api_voice_live_start(_request: Request) -> JSONResponse:
+        try:
+            loop = asyncio.get_running_loop()
+            on_state = getattr(app.state, "on_handsfree_state", None)
+            return JSONResponse(svc.start_live_voice(loop, on_state=on_state))
+        except RuntimeError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    async def api_voice_live_stop(_request: Request) -> JSONResponse:
+        return JSONResponse(svc.stop_live_voice())
+
     async def api_keys_set(request: Request) -> JSONResponse:
         try:
             body = await request.json()
@@ -331,6 +342,8 @@ def create_app(
         Route("/api/voice/cancel", api_voice_cancel, methods=["POST"]),
         Route("/api/voice/handsfree/start", api_voice_handsfree_start, methods=["POST"]),
         Route("/api/voice/handsfree/stop", api_voice_handsfree_stop, methods=["POST"]),
+        Route("/api/voice/live/start", api_voice_live_start, methods=["POST"]),
+        Route("/api/voice/live/stop", api_voice_live_stop, methods=["POST"]),
         Route("/api/voice/devices", api_voice_devices, methods=["GET"]),
         Route("/api/keys", api_keys_set, methods=["POST"]),
         Route("/api/keys/{name}", api_keys_delete, methods=["DELETE"]),

@@ -43,6 +43,7 @@ from .agent import DEFAULT_GROQ_MODEL, FAST_GROQ_MODEL, AgentCore, PendingApprov
 from .context import ContextEngine
 from .cooldowns import CooldownStore
 from .intent import resolve_intent
+from .live_voice import DEFAULT_LIVE_MODEL, GeminiLiveVoiceSession
 from .patterns import (
     APPROVAL_STT_PROMPT as _APPROVAL_STT_PROMPT,
     ATLAS_SELF_CHECK_RE as _ATLAS_SELF_CHECK_RE,
@@ -229,6 +230,9 @@ class DesktopService:
         self._shutdown_cb: Any = None
         self._recorder: Recorder = recorder if recorder is not None else SoundDeviceRecorder()
         self._handsfree: HandsFreeVoiceLoop | None = None
+        self._live_voice: GeminiLiveVoiceSession | None = None
+        self.live_voice_state: str = "stopped"
+        self.live_voice_text: str = ""
         self._handsfree_listener: Any = None
         self._overlay_listener: Any = None
         self._pending_approval: PendingApproval | None = None
@@ -574,6 +578,7 @@ class DesktopService:
         """Start continuous hands-free voice loop (explicit opt-in)."""
         if self.stt_spec == "off":
             raise RuntimeError("No STT key configured. Add GROQ_API_KEY, OPENAI_API_KEY, or GEMINI_API_KEY in Settings.")
+        self.stop_live_voice()
         self.stop_speaking()  # barge-in
         self._recorder.cancel()
         if self._handsfree is not None and self._handsfree.active:
@@ -626,10 +631,62 @@ class DesktopService:
     def handsfree_active(self) -> bool:
         return self._handsfree is not None and self._handsfree.active
 
+    @property
+    def live_voice_active(self) -> bool:
+        return self._live_voice is not None and self._live_voice.active
+
+    def start_live_voice(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        on_state: Any = None,
+        *,
+        model: str = DEFAULT_LIVE_MODEL,
+        play_audio: bool = True,
+    ) -> dict[str, Any]:
+        """Start opt-in real-time Gemini 4 Live full-duplex voice mode."""
+        self.hydrate_vault_keys()
+        api_key = os.environ.get("GEMINI_API_KEY") or self.cfg.api_key("gemini")
+        if not api_key:
+            raise RuntimeError("GEMINI_API_KEY is required for Gemini Live streaming voice.")
+        self.stop_handsfree()
+        self.stop_speaking()
+        self._recorder.cancel()
+        if self._live_voice is not None and self._live_voice.active:
+            return {"live": True, "model": self._live_voice.model, "state": self.live_voice_state}
+        self._handsfree_listener = on_state
+
+        def _handle_live_state(state: str, text: str) -> None:
+            self.live_voice_state = state
+            self.live_voice_text = text
+            if self._handsfree_listener is not None:
+                self._handsfree_listener(state, text)
+
+        lv = GeminiLiveVoiceSession(
+            api_key=api_key,
+            execute_command=self.submit_command,
+            resolve_approval=self.resolve_approval,
+            on_state=_handle_live_state,
+            model=model,
+            device=self.mic_device,
+            play_audio=play_audio,
+        )
+        lv.start(loop)
+        self._live_voice = lv
+        return {"live": True, "model": model}
+
+    def stop_live_voice(self) -> dict[str, Any]:
+        if self._live_voice is not None:
+            self._live_voice.stop()
+            self._live_voice = None
+        self.live_voice_state = "stopped"
+        self.live_voice_text = ""
+        return {"live": False}
+
     def cancel_mic(self) -> dict[str, Any]:
         self._recorder.cancel()
         self.stop_handsfree()
-        return {"listening": False, "handsfree": False}
+        self.stop_live_voice()
+        return {"listening": False, "handsfree": False, "live": False}
 
     def set_overlay_listener(self, listener: Any) -> None:
         self._overlay_listener = listener
@@ -786,10 +843,14 @@ class DesktopService:
                 "language": self.stt_language,
                 "mic_device": self.mic_device,
                 "hotkey": self.hotkey_status,
-                "listening": self._recorder.active or self.handsfree_active,
+                "listening": self._recorder.active or self.handsfree_active or self.live_voice_active,
                 "handsfree": self.handsfree_active,
                 "handsfree_state": self.handsfree_state,
                 "handsfree_text": self.handsfree_text,
+                "live": self.live_voice_active,
+                "live_state": self.live_voice_state,
+                "live_text": self.live_voice_text,
+                "live_model": DEFAULT_LIVE_MODEL,
             },
             "pending_approval": (
                 {
@@ -1900,6 +1961,7 @@ class DesktopService:
 
     def close(self) -> None:
         self.stop_handsfree()
+        self.stop_live_voice()
         self._recorder.cancel()
         if sys.platform == "win32":
             from . import uia_fast

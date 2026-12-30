@@ -411,6 +411,12 @@
   - `src/freefall/desktop/service.py`: reused upstream `local_speech.preload()` in a background daemon thread at startup (skipped for `fake:`/`off` services), emitted distinct `"Transcribing…"` / `"Transcribing (offline)…"` pill states, and showed live transcript captions (`“<command>” — thinking…`) before execution.
   - `src/freefall/audio/handsfree.py`: changed initial post-VAD pill label from `"Thinking…"` → `"Transcribing…"`.
   - Added `test_transcribe_emits_offline_status_and_live_transcript_preview`.
+- Opt-in Gemini 4 Live streaming voice & Android LAN client (2026-12-30):
+  - Verified live `GEMINI_API_KEY` has full `bidiGenerateContent` access to `models/gemini-4-live` (`setupComplete` ACK received live!).
+  - Added `src/freefall/desktop/live_voice.py` (`GeminiLiveVoiceSession`, reusing `src/freefall/providers/gemini_live.py` with zero new deps): full-duplex 16 kHz PCM16 mic → WebSocket → 24 kHz PCM16 playback with instant `START_OF_ACTIVITY_INTERRUPTS` barge-in queue clear, live input/output captions, and `execute_desktop_command` / `answer_approval` tools routed through ATLAS's existing safety gates.
+  - Wired `POST /api/voice/live/start`, `POST /api/voice/live/stop`, and **Start Live Voice (Gemini 4)** button into `service.py`, `app.py`, `static/index.html`, and `static/app.js` (strictly opt-in, off by default).
+  - Added `clients/android/app/src/main/java/run/freefall/atlas/net/AtlasLanClient.kt` (OkHttp client targeting `lan_bridge.py` with runtime Keystore bearer auth). Android SDK (`android-35`/`36`, Java 21) is installed, **but APK build was intentionally skipped because `C:` drive has only `0.16 GB` free** (`D:` has `68.38 GB` free — free space on `C:` or point Gradle/temp to `D:\dev\gradle` before building).
+  - Added `tests/test_live_voice.py`.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.
