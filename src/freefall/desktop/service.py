@@ -40,10 +40,14 @@ from ..tools import windows_ops
 from ..typed_text import scrub as scrub_typed
 from . import computer_use
 from .agent import DEFAULT_GROQ_MODEL, FAST_GROQ_MODEL, AgentCore, PendingApproval
+from . import safety_probe
 from .context import ContextEngine
+from .context_watcher import ContextWatcher
 from .cooldowns import CooldownStore
+from .draw_overlay import get_draw_overlay
 from .intent import resolve_intent
 from .live_voice import DEFAULT_LIVE_MODEL, GeminiLiveVoiceSession
+from .override_watch import OverrideWatcher
 from .watchdog import SystemWatchdog
 from .patterns import (
     APPROVAL_STT_PROMPT as _APPROVAL_STT_PROMPT,
@@ -246,6 +250,12 @@ class DesktopService:
         self._overlay_listener: Any = None
         self._pending_approval: PendingApproval | None = None
         self.context: ContextEngine = context_engine if context_engine is not None else ContextEngine()
+        self.context_watcher = ContextWatcher(self.context)
+        self._live_acting: bool = False
+        self.override_watcher = OverrideWatcher(
+            on_override=self._handle_hardware_override,
+            is_acting=lambda: bool(self.agent._acting or self._live_acting),
+        )
         self.last_intent_log: dict[str, Any] | None = None
         self.agent = AgentCore(
             self.memory,
@@ -257,6 +267,8 @@ class DesktopService:
             on_voice_settings=self.apply_voice_settings,
             context_engine=self.context,
             cooldown_store=self._cooldowns,
+            context_watcher=self.context_watcher,
+            override_watcher=self.override_watcher,
         )
         self._last_overlay_status: dict[str, Any] = {"visible": False, "state": "idle", "text": ""}
         self._last_full_view: dict[str, Any] | None = None
@@ -677,7 +689,7 @@ class DesktopService:
             on_approval_utterance=self._handle_voice_approval,
             is_paused=lambda: self.voice_paused,
             device=self.mic_device,
-            hangover_ms=850,
+            hangover_ms=520,
         )
         hf.start(loop)
         self._handsfree = hf
@@ -701,6 +713,163 @@ class DesktopService:
     def live_voice_active(self) -> bool:
         return self._live_voice is not None and self._live_voice.active
 
+    def _handle_hardware_override(self, reason: str) -> None:
+        """Instant Skydive-style override on physical mouse grab or double-Esc."""
+        label = "Paused (mouse moved)" if reason == "mouse_move" else "Stopped (Esc×2)"
+        self.stop_speaking()
+        self.cancel_active_task_only(label)
+        try:
+            get_draw_overlay().clear()
+        except Exception:
+            pass
+        self._emit_overlay("paused", f"{label} — speak or click to resume", force=True)
+
+    async def handle_live_direct_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Execute a direct Gemini 4 Live action in ONE hop with full safety gates."""
+        from . import uia_fast
+
+        label = str(args.get("label") or args.get("title") or args.get("name") or "")
+        verdict = safety_probe.probe_action(name, args, label=label)
+        if verdict.denied:
+            return {"ok": False, "error": verdict.reason}
+
+        # Read-only & visual highlight actions work even with Desktop Control OFF.
+        if name == "observe_controls":
+            ctx = await asyncio.to_thread(self.context.snapshot)
+            if computer_use.is_sensitive_title(ctx.foreground_title):
+                return {"ok": False, "error": "Sensitive window active — skipped UI inspection."}
+            await self.agent._refresh_ui_snapshot(ctx.foreground_hwnd, timeout_s=1.0)
+            return {
+                "ok": True,
+                "window": ctx.foreground_title,
+                "controls": self.agent._last_ui_text[:2800] or "(no interactive controls found)",
+            }
+
+        if name == "highlight_target":
+            from ..capture.displays_win import list_displays
+
+            displays = await asyncio.to_thread(list_displays)
+            if not displays:
+                return {"ok": False, "error": "no display detected"}
+            d = displays[0]
+            px = d.x + float(args.get("x", 0)) / 1000.0 * d.width_pt
+            py = d.y + float(args.get("y", 0)) / 1000.0 * d.height_pt
+            get_draw_overlay().highlight_point(px, py, label=label[:40], duration_s=2.2, color="#38bdf8")
+            return {"ok": True, "highlighted": {"x": round(px, 1), "y": round(py, 1), "label": label}}
+
+        if name == "open_app":
+            app = await asyncio.to_thread(windows_ops.open_app, str(args.get("name", "")))
+            self.context.invalidate()
+            return {"ok": True, "opened_app": app.name}
+
+        if name == "switch_window":
+            win = await asyncio.to_thread(windows_ops.switch_window, str(args.get("title", "")))
+            self.context.invalidate()
+            self.context_watcher.invalidate()
+            return {"ok": True, "focused_window": win.title}
+
+        # All mutating desktop inputs require Desktop Control ON.
+        if not self.allow_desktop_control:
+            msg = "Desktop Control is OFF — enable it on the pill to click or type."
+            self._notify_control_required(f"Enable Desktop Control for {name}")
+            return {"ok": False, "error": msg}
+
+        if verdict.needs_approval:
+            task = self._new_task(verdict.reason or f"Live action: {name}")
+            task.transition(TaskState.WAITING_FOR_APPROVAL, verdict.reason)
+            approved = await self._wait_for_approval(task, name, verdict.reason, args)
+            if not approved:
+                task.fail("Denied by user")
+                return {"ok": False, "error": "denied by user"}
+            task.complete("Approved")
+
+        self.override_watcher.note_programmatic_move(grace_s=0.55)
+        self._live_acting = True
+        try:
+            if name == "click_element_id":
+                eid = int(args.get("element_id", -1))
+                el = self.agent._last_ui_elements.get(eid)
+                if not el:
+                    return {"ok": False, "error": f"Element [{eid}] not found — call observe_controls first."}
+                x, y = float(el["x"]), float(el["y"])
+                el_label = str(el.get("label") or label)
+                el_verdict = safety_probe.probe_action(name, args, label=el_label)
+                if el_verdict.denied:
+                    return {"ok": False, "error": el_verdict.reason}
+                if el_verdict.needs_approval:
+                    task = self._new_task(el_verdict.reason)
+                    task.transition(TaskState.WAITING_FOR_APPROVAL, el_verdict.reason)
+                    approved = await self._wait_for_approval(task, name, el_verdict.reason, args)
+                    if not approved:
+                        task.fail("Denied by user")
+                        return {"ok": False, "error": "denied by user"}
+                    task.complete("Approved")
+                get_draw_overlay().highlight_point(x, y, label=el_label[:36], duration_s=0.95)
+                before_patch = await asyncio.to_thread(computer_use.capture_region_gray, x, y)
+                res = await asyncio.to_thread(
+                    computer_use.click_at,
+                    x,
+                    y,
+                    button=str(args.get("button") or "left"),
+                    double=bool(args.get("double", False)),
+                )
+                changed, _delta = await asyncio.to_thread(computer_use.verify_region_changed, before_patch, x, y)
+                res["screen_changed"] = changed
+                res["label"] = el_label
+                return res
+
+            if name == "click_at":
+                from ..capture.displays_win import list_displays
+
+                displays = await asyncio.to_thread(list_displays)
+                if not displays:
+                    return {"ok": False, "error": "no display detected"}
+                d = displays[0]
+                x = d.x + float(args.get("x", 0)) / 1000.0 * d.width_pt
+                y = d.y + float(args.get("y", 0)) / 1000.0 * d.height_pt
+                get_draw_overlay().highlight_point(x, y, label=label[:36], duration_s=0.95)
+                before_patch = await asyncio.to_thread(computer_use.capture_region_gray, x, y)
+                res = await asyncio.to_thread(
+                    computer_use.click_at,
+                    x,
+                    y,
+                    button=str(args.get("button") or "left"),
+                    double=bool(args.get("double", False)),
+                )
+                changed, _delta = await asyncio.to_thread(computer_use.verify_region_changed, before_patch, x, y)
+                res["screen_changed"] = changed
+                return res
+
+            if name == "type_into_field":
+                if "x" in args and "y" in args and args["x"] is not None and args["y"] is not None:
+                    from ..capture.displays_win import list_displays
+
+                    displays = await asyncio.to_thread(list_displays)
+                    if displays:
+                        d = displays[0]
+                        px = d.x + float(args["x"]) / 1000.0 * d.width_pt
+                        py = d.y + float(args["y"]) / 1000.0 * d.height_pt
+                        get_draw_overlay().highlight_point(px, py, label=label[:32] or "Field", duration_s=0.8)
+                        await asyncio.to_thread(computer_use.click_at, px, py)
+                return await asyncio.to_thread(
+                    computer_use.type_text,
+                    str(args.get("text", "")),
+                    press_enter=bool(args.get("press_enter", False)),
+                )
+
+            if name == "press_key":
+                return await asyncio.to_thread(computer_use.press_combo, str(args.get("combo", "")))
+
+            if name == "scroll_screen":
+                return await asyncio.to_thread(
+                    computer_use.scroll_screen,
+                    str(args.get("direction", "down")),
+                    int(args.get("amount", 6) or 6),
+                )
+        finally:
+            self._live_acting = False
+        return {"ok": False, "error": f"unsupported live tool: {name}"}
+
     def start_live_voice(
         self,
         loop: asyncio.AbstractEventLoop,
@@ -708,8 +877,9 @@ class DesktopService:
         *,
         model: str = DEFAULT_LIVE_MODEL,
         play_audio: bool = True,
+        enable_vision: bool = True,
     ) -> dict[str, Any]:
-        """Start opt-in real-time Gemini 4 Live full-duplex voice mode."""
+        """Start opt-in real-time Gemini 4 Live full-duplex voice + live screen vision mode."""
         self.hydrate_vault_keys()
         api_key = os.environ.get("GEMINI_API_KEY") or self.cfg.api_key("gemini")
         if not api_key:
@@ -718,7 +888,7 @@ class DesktopService:
         self.stop_speaking()
         self._recorder.cancel()
         if self._live_voice is not None and self._live_voice.active:
-            return {"live": True, "model": self._live_voice.model, "state": self.live_voice_state}
+            return {"live": True, "model": self._live_voice.model, "vision": self._live_voice.vision_enabled, "state": self.live_voice_state}
         self._handsfree_listener = on_state
 
         def _handle_live_state(state: str, text: str) -> None:
@@ -731,14 +901,16 @@ class DesktopService:
             api_key=api_key,
             execute_command=self.submit_command,
             resolve_approval=self.resolve_approval,
+            direct_tool=self.handle_live_direct_tool,
             on_state=_handle_live_state,
             model=model,
             device=self.mic_device,
             play_audio=play_audio,
+            enable_vision=enable_vision,
         )
         lv.start(loop)
         self._live_voice = lv
-        return {"live": True, "model": model}
+        return {"live": True, "model": model, "vision": enable_vision}
 
     def stop_live_voice(self) -> dict[str, Any]:
         if self._live_voice is not None:
@@ -917,6 +1089,7 @@ class DesktopService:
                 "live_state": self.live_voice_state,
                 "live_text": self.live_voice_text,
                 "live_model": DEFAULT_LIVE_MODEL,
+                "live_stats": self._live_voice.stats() if self._live_voice is not None else None,
             },
             "pending_approval": (
                 {
@@ -2223,6 +2396,12 @@ class DesktopService:
         self.stop_speaking()
         self.stop_handsfree()
         self.stop_live_voice()
+        self.override_watcher.stop()
+        self.context_watcher.stop()
+        try:
+            get_draw_overlay().stop()
+        except Exception:
+            pass
         self._recorder.cancel()
         if sys.platform == "win32":
             from . import uia_fast

@@ -461,6 +461,20 @@
   - `src/freefall/desktop/service.py`: wired `on_barge_in=self.stop_speaking`, stopped speech on `submit_command()`, `stop_handsfree()`, `_VOICE_SLEEP_RE`, `_CLOSE_ATLAS_RE`, and `close()` (which now also closes `GeminiTTS` + its fallback worker), and added `_closing` guard so `_finish_reply()` never starts a new utterance during shutdown.
   - `src/freefall/desktop/app.py`: `_schedule_shutdown()` now cuts speech and live voice immediately, then closes `self._tts` before `os._exit(0)`.
   - Added `test_speech_stops_on_next_command_handsfree_stop_and_close`. Verified `test_tts.py`, `test_desktop_voice.py`, `test_handsfree.py`, `test_live_voice.py`: **27 passed, 1 warning in 113.12 s**.
+- Phases 1–3 Real-Time Multimodal, Hybrid Grounding, Draw Overlay, Override & Recipe Memory (2026-12-31):
+  - **Phase 1 — Live Voice + Change-Gated Vision + Direct Tools**:
+    - `src/freefall/desktop/live_voice.py`: upgraded `GeminiLiveVoiceSession` to stream change-gated, blackout-safe `<=1 fps` JPEG frames via `realtimeInput.video` (reusing `capture.gate.ChangeGate` + `grab_safe_screen`), expose direct safety-gated tools (`observe_controls`, `click_element_id`, `click_at`, `highlight_target`, `type_into_field`, `press_key`, `scroll_screen`, `open_app`, `switch_window`), and track `frames_sent`, `frames_skipped`, and `direct_actions` stats.
+    - `src/freefall/desktop/service.py` + `app.py` + `static/`: wired `handle_live_direct_tool()`, `POST /api/voice/live/start` `{vision: bool}`, **Stream live screen frames** toggle, and live stats in `/api/status`.
+  - **Phase 2 — Draw Overlay, Background Context Cache & Hardware Override**:
+    - `src/freefall/desktop/draw_overlay.py`: transparent click-through layered Win32/Tkinter overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`) drawing target rings/boxes + labels before clicks and on `highlight_target`.
+    - `src/freefall/desktop/context_watcher.py`: event-driven foreground-window watcher (`180 ms` poll, skips sensitive windows) keeping compact UIA element maps warm in background so `AgentCore` and Live Voice read controls in `~0 ms`.
+    - `src/freefall/desktop/override_watch.py`: double-`Esc` (`<550 ms`) and physical mouse-grab (`>=90 px`) instant override watcher with `note_programmatic_move()` grace suppression. Started strictly in `run_server()` lifespan (never in unit-test `DesktopService.__init__`).
+    - Lowered hands-free VAD `hangover_ms` from `850 ms` → `520 ms`.
+  - **Phase 3 — Two-Tier Safety Probe & Verified Workflow Recipes**:
+    - `src/freefall/desktop/safety_probe.py`: deterministic `<1 ms` `probe_action()` enforcing `deny`/`confirm`/`allow` synchronously before every direct Live Voice and `AgentCore` action (never bypassed by model confidence).
+    - `src/freefall/memory/store.py` + `agent.py`: added `workflow_recipes` SQLite table scoped strictly by `app_exe` (secret-refused, untrusted-fenced), auto-recording verified multi-step sequences and injecting top matching recipes into `AgentCore.run()`.
+  - Confirmed native Rust client binary `D:\dev\ft\release\freefall-windows.exe` (`1,411,072` bytes) present.
+  - Added `tests/test_skydive_parity.py`. Verified `node --check app.js` (`JS_OK`) and 8 pytest suites (`test_skydive_parity.py`, `test_live_voice.py`, `test_desktop_voice.py`, `test_tts.py`, `test_protocol_spec.py`, `test_memory_store.py`, `test_computer_use.py`, `test_universal_eval.py`): **68 passed, 1 warning in 27.73 s**.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

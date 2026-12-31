@@ -1,15 +1,18 @@
-"""Opt-in real-time Gemini 4 Live streaming voice session for ATLAS (zero new deps).
+"""Opt-in real-time Gemini 4 Live multimodal voice + vision session for ATLAS.
 
-Reuses `src/freefall/providers/gemini_live.py` (`build_ws_url`, `build_setup_message`,
-`LiveSessionConfig`) and `sounddevice==0.5.6`:
-- Streams 16 kHz mono PCM16 mic chunks straight over `BidiGenerateContent` WebSocket.
-- Plays 24 kHz mono PCM16 model audio replies directly (clearing queue immediately on
-  server `interrupted` events for instant full-duplex barge-in!).
-- Shows live `inputAudioTranscription` & `outputAudioTranscription` captions on the pill.
-- Delegates computer actions through `execute_desktop_command(command)` back into
-  `DesktopService.submit_command()` so ALL existing safety gates, approval popups,
-  password-manager blackout, `gsk_` redaction, and `AppAdapter` tools remain enforced.
-- Strictly opt-in: NEVER records unless the user explicitly starts Live Voice.
+Skydive-class streaming loop (zero new dependencies):
+- Streams 16 kHz mono PCM16 mic chunks straight over `BidiGenerateContent`.
+- Streams change-gated, blackout-safe JPEG screen frames (`<= 1 fps`) via
+  `realtimeInput.video` (reusing `capture.gate.ChangeGate` + `grab_safe_screen`).
+- Plays 24 kHz mono PCM16 model audio replies directly with instant barge-in.
+- Exposes direct safety-gated desktop tools (`observe_controls`, `click_element_id`,
+  `click_at`, `type_into_field`, `press_key`, `scroll_screen`, `switch_window`,
+  `open_app`, `highlight_target`) so Gemini 4 acts in ONE round-trip instead of
+  bouncing through STT -> Groq -> Vision -> TTS.
+- Enforces ALL safety invariants: `allow_desktop_control`, `safety_probe.probe_action`,
+  explicit Approve/Deny confirmations, password-manager blackout, redaction, and
+  `override_watch` mouse/Esc yield.
+- Strictly opt-in: NEVER records or captures until the user starts Live Voice.
 """
 
 from __future__ import annotations
@@ -19,12 +22,14 @@ import base64
 import json
 import ssl
 import threading
+import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 import certifi
 from websockets.asyncio.client import connect
 
+from ..capture.gate import ChangeGate, encode_jpeg
 from ..providers.base import ToolSpec
 from ..providers.gemini_live import LiveSessionConfig, build_setup_message, build_ws_url
 from ..redact import redact
@@ -33,37 +38,157 @@ DEFAULT_LIVE_MODEL = "models/gemini-4-live"
 IN_RATE = 16000
 OUT_RATE = 24000
 CHUNK_MS = 40
+DEFAULT_VISION_MAX_EDGE = 1280
+DEFAULT_VISION_FPS = 1.0
 
 LIVE_SYSTEM_PROMPT = (
-    "You are ATLAS, a fast, helpful personal Windows 11 voice assistant. "
-    "Speak concisely and naturally (1-2 short sentences). "
-    "Whenever the user asks to do ANYTHING on the computer (open an app/site, switch window/tab, "
-    "search, play/pause media, click/mute/control an app like Discord or Chrome, take a screenshot, "
-    "read files/screen, remember something, check news/research, or cancel a task), ALWAYS call "
-    "`execute_desktop_command` with a clear command string and then briefly report the verified result. "
-    "If ATLAS asks for approval and the user explicitly says yes/approve or no/deny, call `answer_approval`. "
-    "Never claim an action succeeded unless the tool returned ok=true."
+    "You are ATLAS, a fast, real-time Windows 11 voice and vision assistant. "
+    "You can continuously see the user's screen (when Live Vision is on) and hear them live. "
+    "Speak concisely (1-2 short sentences). "
+    "Act FAST using direct tools whenever possible: "
+    "- To see exact buttons/IDs, call `observe_controls`. "
+    "- To click a visible control or coordinate from the live video feed, call `click_element_id` or `click_at` (x,y on 0-1000 grid). "
+    "- To point out something visually without clicking ('show me where X is'), call `highlight_target`. "
+    "- To type, press keys, scroll, open apps, or switch windows, call those direct tools. "
+    "- For web research, YouTube, files, memory, screenshots, or complex multi-step workflows, call `execute_desktop_command`. "
+    "- If ATLAS asks for approval and the user clearly says yes/approve or no/deny, call `answer_approval`. "
+    "Never fake success — only confirm an action if the tool returned ok=true."
 )
 
 LIVE_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
-        name="execute_desktop_command",
-        description="Execute a Windows desktop, browser, media, screenshot, app-control, file, memory, or research command via ATLAS with full safety gates.",
+        name="observe_controls",
+        description="Return numbered interactive UI controls [id] for the active window (fast, exact coordinates).",
+        parameters={"type": "object", "properties": {}},
+    ),
+    ToolSpec(
+        name="click_element_id",
+        description="Click a UI control by its exact [id] from observe_controls.",
         parameters={
             "type": "object",
-            "properties": {"command": {"type": "string", "description": "Natural-language command for ATLAS to execute."}},
+            "properties": {
+                "element_id": {"type": "integer"},
+                "label": {"type": "string"},
+                "button": {"type": "string", "description": "left or right"},
+                "double": {"type": "boolean"},
+            },
+            "required": ["element_id"],
+        },
+    ),
+    ToolSpec(
+        name="click_at",
+        description="Click screen coordinates on a 0-1000 normalized grid based on the live screen video.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "description": "0..1000 horizontal"},
+                "y": {"type": "number", "description": "0..1000 vertical"},
+                "label": {"type": "string", "description": "Visible name of target"},
+                "button": {"type": "string"},
+                "double": {"type": "boolean"},
+            },
+            "required": ["x", "y"],
+        },
+    ),
+    ToolSpec(
+        name="highlight_target",
+        description="Draw a temporary ring/box overlay to visually point out an item on screen without clicking.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "x": {"type": "number", "description": "0..1000 horizontal"},
+                "y": {"type": "number", "description": "0..1000 vertical"},
+                "label": {"type": "string"},
+            },
+            "required": ["x", "y"],
+        },
+    ),
+    ToolSpec(
+        name="type_into_field",
+        description="Click/focus a field (optional 0-1000 x,y) and type text. press_enter=true asks approval.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "press_enter": {"type": "boolean"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "label": {"type": "string"},
+            },
+            "required": ["text"],
+        },
+    ),
+    ToolSpec(
+        name="press_key",
+        description="Press a key or shortcut (e.g. 'ctrl+l', 'space', 'ctrl+tab'). Risky chords ask approval.",
+        parameters={
+            "type": "object",
+            "properties": {"combo": {"type": "string"}},
+            "required": ["combo"],
+        },
+    ),
+    ToolSpec(
+        name="scroll_screen",
+        description="Scroll the active view up or down.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "direction": {"type": "string", "description": "up or down"},
+                "amount": {"type": "integer"},
+            },
+            "required": ["direction"],
+        },
+    ),
+    ToolSpec(
+        name="open_app",
+        description="Launch an installed Windows app by name.",
+        parameters={
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            "required": ["name"],
+        },
+    ),
+    ToolSpec(
+        name="switch_window",
+        description="Focus an open window matching title.",
+        parameters={
+            "type": "object",
+            "properties": {"title": {"type": "string"}},
+            "required": ["title"],
+        },
+    ),
+    ToolSpec(
+        name="execute_desktop_command",
+        description="Run web research, YouTube, files, screenshots, memory, or multi-step workflows via ATLAS with full safety gates.",
+        parameters={
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
             "required": ["command"],
         },
     ),
     ToolSpec(
         name="answer_approval",
-        description="Approve or deny a currently pending ATLAS safety confirmation when the user explicitly answers.",
+        description="Approve or deny a pending ATLAS confirmation when the user explicitly answers.",
         parameters={
             "type": "object",
             "properties": {"approved": {"type": "boolean"}},
             "required": ["approved"],
         },
     ),
+)
+
+_DIRECT_TOOL_NAMES = frozenset(
+    {
+        "observe_controls",
+        "click_element_id",
+        "click_at",
+        "highlight_target",
+        "type_into_field",
+        "press_key",
+        "scroll_screen",
+        "open_app",
+        "switch_window",
+    }
 )
 
 
@@ -88,9 +213,8 @@ class _AudioPlayer:
                         outdata[:] = self._buf[:need]
                         del self._buf[:need]
                     elif self._buf:
-                        avail = len(self._buf)
-                        outdata[:avail] = self._buf
-                        outdata[avail:] = b"\x00" * (need - avail)
+                        outdata[: len(self._buf)] = self._buf
+                        outdata[len(self._buf) :] = b"\x00" * (need - len(self._buf))
                         self._buf.clear()
                     else:
                         outdata[:] = b"\x00" * need
@@ -111,7 +235,6 @@ class _AudioPlayer:
         if not self._enabled or not pcm:
             return
         with self._lock:
-            # Cap queued playback to ~12 s to prevent unbounded growth.
             if len(self._buf) > self._rate * 2 * 12:
                 return
             self._buf.extend(pcm)
@@ -136,7 +259,7 @@ class _AudioPlayer:
 
 
 class GeminiLiveVoiceSession:
-    """Bidirectional Gemini 4 Live voice session hooked into ATLAS desktop tools."""
+    """Bidirectional Gemini 4 Live voice + change-gated vision session."""
 
     def __init__(
         self,
@@ -144,18 +267,26 @@ class GeminiLiveVoiceSession:
         api_key: str,
         execute_command: Callable[[str], Awaitable[dict[str, Any]]],
         resolve_approval: Callable[[bool], dict[str, Any] | None],
+        direct_tool: Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+        capture_frame: Callable[[], Awaitable[bytes | None]] | None = None,
         on_state: Callable[[str, str], None] | None = None,
         model: str = DEFAULT_LIVE_MODEL,
         device: int | None = None,
         play_audio: bool = True,
+        enable_vision: bool = True,
+        vision_fps: float = DEFAULT_VISION_FPS,
     ) -> None:
         self._api_key = api_key
         self._execute_command = execute_command
         self._resolve_approval = resolve_approval
+        self._direct_tool = direct_tool
+        self._capture_frame = capture_frame
         self._on_state = on_state
         self._model = model
         self._device = device
         self._play_audio = play_audio
+        self._enable_vision = bool(enable_vision)
+        self._vision_interval_s = 1.0 / max(0.2, min(1.0, float(vision_fps)))
 
         self._active = False
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -165,6 +296,9 @@ class GeminiLiveVoiceSession:
         self._task: asyncio.Task[None] | None = None
         self._last_user_text = ""
         self._last_ai_text = ""
+        self.frames_sent: int = 0
+        self.frames_skipped: int = 0
+        self.direct_actions: int = 0
 
     @property
     def active(self) -> bool:
@@ -173,6 +307,20 @@ class GeminiLiveVoiceSession:
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def vision_enabled(self) -> bool:
+        return self._enable_vision
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "active": self._active,
+            "model": self._model,
+            "vision": self._enable_vision,
+            "frames_sent": self.frames_sent,
+            "frames_skipped": self.frames_skipped,
+            "direct_actions": self.direct_actions,
+        }
 
     def _emit(self, state: str, text: str) -> None:
         if self._on_state is not None:
@@ -191,6 +339,9 @@ class GeminiLiveVoiceSession:
         self._active = True
         self._last_user_text = ""
         self._last_ai_text = ""
+        self.frames_sent = 0
+        self.frames_skipped = 0
+        self.direct_actions = 0
 
         if self._play_audio and stream_factory is None:
             self._player.start()
@@ -220,7 +371,8 @@ class GeminiLiveVoiceSession:
         else:
             self._in_stream = stream_factory(self._enqueue_from_test)
 
-        self._emit("listening", "Live Voice active (Gemini 4 Live) — speak naturally")
+        label = "Live Voice + Vision active (Gemini 4)" if self._enable_vision else "Live Voice active (Gemini 4)"
+        self._emit("listening", f"{label} — speak naturally")
         self._task = loop.create_task(self._run(ws_factory=ws_factory))
 
     def _enqueue_from_test(self, chunk: bytes) -> None:
@@ -273,6 +425,55 @@ class GeminiLiveVoiceSession:
             }
             await ws.send(json.dumps(payload))
 
+    async def _default_capture_frame(self, gate: ChangeGate) -> bytes | None:
+        from ..capture.displays_win import list_displays
+        from . import computer_use
+
+        if await asyncio.to_thread(computer_use.sensitive_window_active):
+            return None
+        displays = await asyncio.to_thread(list_displays)
+        if not displays:
+            return None
+        img, _masked = await asyncio.to_thread(computer_use.grab_safe_screen, displays[0], DEFAULT_VISION_MAX_EDGE)
+        keep, _changed, _score = gate.check(img, time.monotonic())
+        if not keep:
+            return None
+        return await asyncio.to_thread(encode_jpeg, img, 65)
+
+    async def _send_video_loop(self, ws: Any) -> None:
+        if not self._enable_vision:
+            return
+        gate = ChangeGate(threshold=2.0, heartbeat_s=4.0)
+        while self._active:
+            t0 = time.monotonic()
+            try:
+                if self._capture_frame is not None:
+                    jpeg = await self._capture_frame()
+                else:
+                    jpeg = await self._default_capture_frame(gate)
+                if not self._active:
+                    break
+                if jpeg:
+                    payload = {
+                        "realtimeInput": {
+                            "video": {
+                                "mimeType": "image/jpeg",
+                                "data": base64.b64encode(jpeg).decode("ascii"),
+                            }
+                        }
+                    }
+                    await ws.send(json.dumps(payload))
+                    self.frames_sent += 1
+                else:
+                    self.frames_skipped += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self.frames_skipped += 1
+            elapsed = time.monotonic() - t0
+            wait_s = max(0.05, self._vision_interval_s - elapsed)
+            await asyncio.sleep(wait_s)
+
     async def _handle_tool_calls(self, ws: Any, tool_call: dict[str, Any]) -> None:
         calls = tool_call.get("functionCalls") or tool_call.get("function_calls") or []
         responses: list[dict[str, Any]] = []
@@ -280,14 +481,21 @@ class GeminiLiveVoiceSession:
             fc_id = str(fc.get("id") or "")
             name = str(fc.get("name") or "")
             args = fc.get("args") or {}
-            if name == "execute_desktop_command":
+            if name in _DIRECT_TOOL_NAMES and self._direct_tool is not None:
+                self._emit("thinking", f"Fast action: {name}")
+                try:
+                    out_payload = await self._direct_tool(name, dict(args))
+                    self.direct_actions += 1
+                except Exception as exc:
+                    out_payload = {"ok": False, "error": redact(str(exc))}
+            elif name == "execute_desktop_command":
                 cmd = str(args.get("command") or "").strip()
                 self._emit("thinking", f"Running: {cmd[:60]}")
                 try:
                     res = await self._execute_command(cmd)
                     reply = str(res.get("reply") or "Done.")
                     state = str((res.get("task") or {}).get("state") or "COMPLETED")
-                    out_payload: dict[str, Any] = {"ok": state != "FAILED", "state": state, "reply": reply}
+                    out_payload = {"ok": state != "FAILED", "state": state, "reply": reply}
                 except Exception as exc:
                     out_payload = {"ok": False, "error": redact(str(exc))}
             elif name == "answer_approval":
@@ -365,6 +573,7 @@ class GeminiLiveVoiceSession:
                 output_audio_transcription=True,
                 input_audio_transcription=True,
                 audio_sample_rate=IN_RATE,
+                max_fps=1.0,
                 activity_handling="START_OF_ACTIVITY_INTERRUPTS",
                 enable_context_compression=True,
                 enable_session_resumption=True,
@@ -376,16 +585,21 @@ class GeminiLiveVoiceSession:
             if ws_factory is not None:
                 async with ws_factory() as ws:
                     await ws.send(json.dumps(setup_msg))
-                    await asyncio.gather(self._send_audio_loop(ws), self._recv_loop(ws))
+                    tasks = [self._send_audio_loop(ws), self._recv_loop(ws)]
+                    if self._enable_vision:
+                        tasks.append(self._send_video_loop(ws))
+                    await asyncio.gather(*tasks)
             else:
                 url = build_ws_url() + f"?key={self._api_key}"
                 ssl_ctx = ssl.create_default_context(cafile=certifi.where())
                 async with connect(url, ssl=ssl_ctx, open_timeout=10.0, max_size=4 * 1024 * 1024) as ws:
                     await ws.send(json.dumps(setup_msg))
-                    # Wait for setupComplete before streaming mic chunks.
                     ack = await asyncio.wait_for(ws.recv(), timeout=10.0)
                     await self._handle_server_message(ws, ack)
-                    await asyncio.gather(self._send_audio_loop(ws), self._recv_loop(ws))
+                    tasks = [self._send_audio_loop(ws), self._recv_loop(ws)]
+                    if self._enable_vision:
+                        tasks.append(self._send_video_loop(ws))
+                    await asyncio.gather(*tasks)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

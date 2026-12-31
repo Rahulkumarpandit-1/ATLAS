@@ -52,6 +52,15 @@ CREATE TABLE IF NOT EXISTS ui_hints (
   updated REAL NOT NULL,
   UNIQUE(app_exe, hint_key)
 );
+CREATE TABLE IF NOT EXISTS workflow_recipes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  app_exe TEXT NOT NULL,
+  goal_key TEXT NOT NULL,
+  steps_summary TEXT NOT NULL,
+  verified_count INTEGER NOT NULL DEFAULT 1,
+  updated REAL NOT NULL,
+  UNIQUE(app_exe, goal_key)
+);
 """
 
 
@@ -307,6 +316,57 @@ class MemoryStore:
                 (app_exe.strip().casefold(), hint_key.strip()),
             )
             return cur.rowcount > 0
+
+    # ---- Verified multi-step workflow recipes (strictly scoped by app_exe) ----
+
+    def record_workflow_recipe(self, app_exe: str, goal_key: str, steps_summary: str) -> dict[str, Any]:
+        """Store a verified app-scoped multi-step recipe (refuses secrets, never edits code)."""
+        exe = _sanitize_key(app_exe).casefold()
+        goal = _sanitize_key(goal_key)[:100].casefold()
+        summary = _sanitize_value(steps_summary)[:400]
+        now = time.time()
+        with self._lock, self._db:
+            row = self._db.execute(
+                "SELECT verified_count FROM workflow_recipes WHERE app_exe = ? AND goal_key = ?",
+                (exe, goal),
+            ).fetchone()
+            if row is not None:
+                count = int(row[0]) + 1
+                self._db.execute(
+                    "UPDATE workflow_recipes SET steps_summary = ?, verified_count = ?, updated = ? WHERE app_exe = ? AND goal_key = ?",
+                    (summary, count, now, exe, goal),
+                )
+            else:
+                count = 1
+                self._db.execute(
+                    "INSERT INTO workflow_recipes (app_exe, goal_key, steps_summary, verified_count, updated) VALUES (?, ?, ?, ?, ?)",
+                    (exe, goal, summary, count, now),
+                )
+        return {"app_exe": exe, "goal_key": goal, "steps_summary": summary, "verified_count": count, "updated": now}
+
+    def list_workflow_recipes(self, app_exe: str = "", *, limit: int = 8) -> list[dict[str, Any]]:
+        cap = max(1, min(50, int(limit)))
+        with self._lock:
+            if app_exe:
+                rows = self._db.execute(
+                    "SELECT app_exe, goal_key, steps_summary, verified_count, updated FROM workflow_recipes WHERE app_exe = ? ORDER BY verified_count DESC, updated DESC LIMIT ?",
+                    (app_exe.strip().casefold(), cap),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT app_exe, goal_key, steps_summary, verified_count, updated FROM workflow_recipes ORDER BY verified_count DESC, updated DESC LIMIT ?",
+                    (cap,),
+                ).fetchall()
+        return [
+            {
+                "app_exe": str(r[0]),
+                "goal_key": str(r[1]),
+                "steps_summary": str(r[2]),
+                "verified_count": int(r[3]),
+                "updated": float(r[4]),
+            }
+            for r in rows
+        ]
 
     def prompt_context(self, query: str = "", *, max_chars: int = MAX_CONTEXT_CHARS) -> str:
         """Build an untrusted-data memory block for relevant preferences and approved notes."""

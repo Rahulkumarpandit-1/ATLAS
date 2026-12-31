@@ -224,11 +224,18 @@ def create_app(
     async def api_voice_handsfree_stop(_request: Request) -> JSONResponse:
         return JSONResponse(svc.stop_handsfree())
 
-    async def api_voice_live_start(_request: Request) -> JSONResponse:
+    async def api_voice_live_start(request: Request) -> JSONResponse:
         try:
             loop = asyncio.get_running_loop()
             on_state = getattr(app.state, "on_handsfree_state", None)
-            return JSONResponse(svc.start_live_voice(loop, on_state=on_state))
+            enable_vision = True
+            try:
+                body = await request.json()
+                if isinstance(body, dict) and "vision" in body:
+                    enable_vision = bool(body["vision"])
+            except Exception:
+                pass
+            return JSONResponse(svc.start_live_voice(loop, on_state=on_state, enable_vision=enable_vision))
         except RuntimeError as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
@@ -504,8 +511,13 @@ def run_server(*, host: str = "127.0.0.1", port: int = 8787, open_browser: bool 
         loop_holder["loop"] = asyncio.get_running_loop()
         _app.state.on_handsfree_state = _on_hf_state
         if sys.platform == "win32":
+            from .draw_overlay import get_draw_overlay
+
             pill.start()
             tray.start()
+            get_draw_overlay().start()
+            svc.context_watcher.start()
+            svc.override_watcher.start()
             hotkey = GlobalHotkey(_on_hotkey)
             if hotkey.start():
                 svc.hotkey_status = "Ctrl+Alt+Space"
@@ -516,6 +528,14 @@ def run_server(*, host: str = "127.0.0.1", port: int = 8787, open_browser: bool 
         finally:
             if hotkey is not None:
                 hotkey.stop()
+            svc.override_watcher.stop()
+            svc.context_watcher.stop()
+            try:
+                from .draw_overlay import get_draw_overlay
+
+                get_draw_overlay().stop()
+            except Exception:
+                pass
             tray.stop()
             pill.stop()
 

@@ -40,8 +40,9 @@ from ..redact import redact
 from ..tasks.state import TaskExecution, TaskState
 from ..tools import web_research, windows_ops
 from ..typed_text import scrub as scrub_typed
-from . import cdp, computer_use, uia_fast
+from . import cdp, computer_use, safety_probe, uia_fast
 from .adapters import AdapterRegistry
+from .draw_overlay import get_draw_overlay
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -395,6 +396,8 @@ class AgentCore:
         groq_chat_fn: Callable[[list[dict[str, Any]], list[dict[str, Any]]], Awaitable[dict[str, Any]]] | None = None,
         context_engine: Any = None,
         cooldown_store: Any = None,
+        context_watcher: Any = None,
+        override_watcher: Any = None,
     ) -> None:
         self.memory = memory
         self.cfg = config
@@ -408,6 +411,9 @@ class AgentCore:
         self._groq_chat_fn = groq_chat_fn
         self._context_engine = context_engine
         self._cooldown_store = cooldown_store
+        self._context_watcher = context_watcher
+        self._override_watcher = override_watcher
+        self._acting: bool = False
         self._model_cooldowns: dict[str, float] = {}
         self.last_model_used: str = groq_model
         self.last_research: dict[str, Any] | None = None
@@ -564,15 +570,29 @@ class AgentCore:
         label = str(grounded.get("label") or "")
         x = float(grounded["x"])
         y = float(grounded["y"])
-        if grounded.get("risky") or computer_use.is_risky_label(label):
+        verdict = safety_probe.probe_action(tool_name, args, label=label)
+        if verdict.denied:
+            return {"ok": False, "error": verdict.reason}
+        if grounded.get("risky") or verdict.needs_approval or computer_use.is_risky_label(label):
             approved = await self._ask(task, tool_name, f"Click risky control: {label}", args or {})
             if not approved:
                 return {"ok": False, "error": "user denied risky click"}
-        before_state = await asyncio.to_thread(uia_fast.element_state_at, x, y)
-        before_patch = await asyncio.to_thread(computer_use.capture_region_gray, x, y)
-        res = await asyncio.to_thread(computer_use.click_at, x, y, button=button, double=double)
-        region_changed, patch_delta = await asyncio.to_thread(computer_use.verify_region_changed, before_patch, x, y)
-        after_state = await asyncio.to_thread(uia_fast.element_state_at, x, y)
+        # Visual target reticle ("Draw" feedback) + suppress mouse-move override during our click.
+        try:
+            get_draw_overlay().highlight_point(x, y, label=label[:36], duration_s=0.95)
+        except Exception:
+            pass
+        if self._override_watcher is not None:
+            self._override_watcher.note_programmatic_move(grace_s=0.55)
+        self._acting = True
+        try:
+            before_state = await asyncio.to_thread(uia_fast.element_state_at, x, y)
+            before_patch = await asyncio.to_thread(computer_use.capture_region_gray, x, y)
+            res = await asyncio.to_thread(computer_use.click_at, x, y, button=button, double=double)
+            region_changed, patch_delta = await asyncio.to_thread(computer_use.verify_region_changed, before_patch, x, y)
+            after_state = await asyncio.to_thread(uia_fast.element_state_at, x, y)
+        finally:
+            self._acting = False
         uia_changed, uia_note = uia_fast.diff_element_state(before_state, after_state)
         verified_changed: bool | None
         if uia_changed is True or region_changed is True:
@@ -626,7 +646,14 @@ class AgentCore:
             del self.recent_failures[:-25]
 
     async def _refresh_ui_snapshot(self, hwnd: int = 0, *, timeout_s: float = 1.2) -> None:
-        """Refresh the cached live interactive UIA element map quickly without stalling Vision."""
+        """Use warm background ContextWatcher snapshot (~0 ms) when fresh, else fast UIA dump."""
+        if self._context_watcher is not None and hwnd:
+            warm = self._context_watcher.get_warm(hwnd, max_age_s=6.0)
+            if warm is not None:
+                self._last_ui_elements = dict(warm.elements)
+                self._last_ui_text = warm.elements_text
+                self._last_ui_hwnd = hwnd
+                return
         dump = await asyncio.to_thread(uia_fast.dump_ui_elements, hwnd, max_elements=60, timeout_s=timeout_s)
         if dump.get("ok") and dump.get("elements"):
             els = dump["elements"]
@@ -1078,13 +1105,21 @@ class AgentCore:
         self._last_ui_text = ""
         self._last_ui_hwnd = 0
         self._scratchpad = {}
+        active_exe = ""
+        verified_steps: list[str] = []
         try:
             if self._context_engine is not None:
                 ctx = await asyncio.to_thread(self._context_engine.snapshot)
+                active_exe = ctx.active_exe or ""
                 summary = ctx.compact_summary(max_windows=12)
                 if summary:
                     messages.append({"role": "system", "content": _fence_untrusted(summary)})
                 self._last_ui_hwnd = ctx.foreground_hwnd
+                if active_exe:
+                    recipes = self.memory.list_workflow_recipes(active_exe, limit=4)
+                    if recipes:
+                        r_lines = [f"- {r['goal_key']}: {r['steps_summary']} ({r['verified_count']}x)" for r in recipes]
+                        messages.append({"role": "system", "content": _fence_untrusted("Verified app recipes:\n" + "\n".join(r_lines))})
             else:
                 open_wins = await asyncio.to_thread(windows_ops.list_windows)
                 titles = [w.title[:45] for w in open_wins if w.title not in ("Program Manager", "ATLAS Pill")][:12]
@@ -1230,10 +1265,11 @@ class AgentCore:
                     if result.get("ok"):
                         if fn_name in _browser_open_tools:
                             browser_opened_this_run = True
+                        verified_steps.append(fn_name)
                         task.mark_completed(action_id)
                     else:
                         err_txt = str(result.get("error", "failed"))
-                        self.record_failure(fn_name, err_txt)
+                        self.record_failure(fn_name, err_txt, app_exe=active_exe)
                         task.mark_failed(action_id, err_txt)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(result, ensure_ascii=False)})
             if not task.is_terminal and task.state != TaskState.PLANNING:
@@ -1249,6 +1285,13 @@ class AgentCore:
                 "model_ms": round(model_ms_total, 1),
                 "total_ms": round((time.perf_counter() - t_start) * 1000, 1),
             }
+        if task.state == TaskState.COMPLETED and active_exe and len(verified_steps) >= 2:
+            try:
+                goal_key = " ".join(user_text.casefold().split())[:80]
+                steps_txt = " -> ".join(verified_steps[:6])
+                self.memory.record_workflow_recipe(active_exe, goal_key, steps_txt)
+            except MemoryError:
+                pass
         return task.result or task.error, {
             "model": self.groq_model,
             "steps": MAX_STEPS,

@@ -641,16 +641,17 @@
     $("liveVoiceBtn").addEventListener("click", async () => {
       try {
         if (!liveActive) {
-          const res = await api("/api/voice/live/start", { method: "POST" });
+          const vision = $("liveVisionCheck") ? $("liveVisionCheck").checked : true;
+          const res = await api("/api/voice/live/start", { method: "POST", body: { vision } });
           if (res.live) {
             liveActive = true;
             $("liveVoiceBtn").textContent = "Stop Live Voice";
-            $("liveHint").textContent = `Live Voice ACTIVE (${res.model}) — speak naturally with instant barge-in.`;
+            $("liveHint").textContent = `Live ${res.vision ? "Voice + Vision" : "Voice"} ACTIVE (${res.model}) — direct fast tools & instant barge-in.`;
           }
         } else {
           await api("/api/voice/live/stop", { method: "POST" });
           liveActive = false;
-          $("liveVoiceBtn").textContent = "Start Live Voice (Gemini 4)";
+          $("liveVoiceBtn").textContent = "Start Live Voice + Vision (Gemini 4)";
           $("liveHint").textContent = "Live Voice stopped.";
         }
         loadStatus();
