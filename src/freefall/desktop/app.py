@@ -431,12 +431,29 @@ def run_server(*, host: str = "127.0.0.1", port: int = 8787, open_browser: bool 
         import os
         import threading
 
+        # Cut audio immediately on close so neither Gemini TTS nor SAPI keeps speaking.
+        try:
+            svc.stop_speaking()
+        except Exception:
+            pass
+        try:
+            svc.stop_live_voice()
+        except Exception:
+            pass
+
         def _exit_soon() -> None:
             import time
 
-            time.sleep(0.4)
+            time.sleep(0.15)
             try:
+                svc.stop_speaking()
                 svc.stop_handsfree()
+                svc.stop_live_voice()
+            except Exception:
+                pass
+            try:
+                if hasattr(svc._tts, "close"):
+                    svc._tts.close()
             except Exception:
                 pass
             try:

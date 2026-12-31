@@ -455,6 +455,12 @@
   - `src/freefall/desktop/agent.py`: tightened Groq timeout (`connect=5s, read=12s`) with `httpx.HTTPError` failover and raised Gemini `429` cooldown cap from `90 s` → `1800 s`.
   - Cleaned bogus `stt:whisper:small` entry from `~/.freefall/provider_cooldowns.json` and seeded live `tts:gemini-3.8-flash-lite-tts` + `chat:gemini:gemini-3-flash-preview` cooldowns.
   - Verified `test_tts.py`, `test_desktop_voice.py`, `test_computer_use.py`, `test_live_voice.py`: **36 passed, 1 warning in 22.95 s**.
+- Instant speech cutoff on barge-in, next command, sleep, and exit (2026-12-31):
+  - `src/freefall/audio/tts.py`: tracked active `sounddevice` output stream (`_active_stream`), reduced chunk size from `80 ms` → `40 ms`, and called `stream.abort()` inside `GeminiTTS.stop()` for immediate cutoff.
+  - `src/freefall/audio/handsfree.py`: added `on_barge_in` callback invoked the instant VAD detects speech `start` so ATLAS stops talking the moment you begin speaking your next command.
+  - `src/freefall/desktop/service.py`: wired `on_barge_in=self.stop_speaking`, stopped speech on `submit_command()`, `stop_handsfree()`, `_VOICE_SLEEP_RE`, `_CLOSE_ATLAS_RE`, and `close()` (which now also closes `GeminiTTS` + its fallback worker), and added `_closing` guard so `_finish_reply()` never starts a new utterance during shutdown.
+  - `src/freefall/desktop/app.py`: `_schedule_shutdown()` now cuts speech and live voice immediately, then closes `self._tts` before `os._exit(0)`.
+  - Added `test_speech_stops_on_next_command_handsfree_stop_and_close`. Verified `test_tts.py`, `test_desktop_voice.py`, `test_handsfree.py`, `test_live_voice.py`: **27 passed, 1 warning in 113.12 s**.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

@@ -312,6 +312,7 @@ class DesktopService:
         self._active_task_id: int | None = None
         self._active_job: asyncio.Task[None] | None = None
         self._speak_task: asyncio.Task[None] | None = None
+        self._closing: bool = False
         self._messages: deque[ChatMessage] = deque(maxlen=200)
         self._last_error: str = ""
 
@@ -667,6 +668,7 @@ class DesktopService:
         hf = HandsFreeVoiceLoop(
             on_utterance=_on_utterance,
             on_state=_handle_state,
+            on_barge_in=self.stop_speaking,
             is_waiting_approval=lambda: (
                 self._pending_approval is not None
                 or self._has_active_task()
@@ -682,6 +684,7 @@ class DesktopService:
         return {"handsfree": True, "stt": self.stt_spec}
 
     def stop_handsfree(self) -> dict[str, Any]:
+        self.stop_speaking()
         if self._handsfree is not None:
             self._handsfree.stop()
             self._handsfree = None
@@ -1173,6 +1176,8 @@ class DesktopService:
         cleaned = (text or "").strip()
         if not cleaned:
             raise ValueError("command cannot be empty")
+        # Always silence any ongoing reply as soon as a new command arrives.
+        self.stop_speaking()
         self._cleanup_stale_active_task()
         if self._has_active_task() and _CANCEL_TASK_RE.match(cleaned):
             cancelled = self.cancel_active_task_only("Cancelled by user")
@@ -1300,7 +1305,7 @@ class DesktopService:
             self.memory.add_short_term("assistant", reply)
         except MemoryError:
             pass
-        if self.tts_enabled and reply and not self.live_voice_active:
+        if self.tts_enabled and reply and not self.live_voice_active and not self._closing:
             # Cancel any previous in-flight speech before starting the new reply
             # so two voices never talk over each other.
             self.stop_speaking()
@@ -1538,12 +1543,15 @@ class DesktopService:
             task.start_action("exit_atlas")
             task.mark_completed("exit_atlas")
             task.complete("Closing ATLAS")
+            self._closing = True
+            self.stop_speaking()
             if self._shutdown_cb is not None:
                 self._shutdown_cb()
             return "Goodbye — closing ATLAS.", "local"
 
         if _VOICE_SLEEP_RE.match(text):
             self.voice_paused = True
+            self.stop_speaking()
             self._emit_overlay("paused", "Paused — say 'ATLAS' or 'Start' (Ctrl+Alt+Space to exit mic)")
             task.transition(TaskState.EXECUTING, "pausing voice listener")
             task.add_action("voice_pause", "Pause listening")
@@ -2211,6 +2219,8 @@ class DesktopService:
                     brain_proc.kill()
 
     def close(self) -> None:
+        self._closing = True
+        self.stop_speaking()
         self.stop_handsfree()
         self.stop_live_voice()
         self._recorder.cancel()
@@ -2218,7 +2228,7 @@ class DesktopService:
             from . import uia_fast
 
             uia_fast.shutdown_uia_worker()
-        if isinstance(self._tts, WindowsSystemSpeechTTS):
+        if isinstance(self._tts, (WindowsSystemSpeechTTS, GeminiTTS)):
             self._tts.close()
         self.pairing.close()
         self.memory.close()

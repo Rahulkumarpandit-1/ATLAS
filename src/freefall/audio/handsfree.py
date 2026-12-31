@@ -36,6 +36,7 @@ class HandsFreeVoiceLoop:
         *,
         on_utterance: Callable[[bytes, int], Awaitable[str]],
         on_state: Callable[[str, str], None] | None = None,
+        on_barge_in: Callable[[], None] | None = None,
         is_waiting_approval: Callable[[], bool] | None = None,
         on_approval_utterance: Callable[[bytes, int], Awaitable[None]] | None = None,
         is_paused: Callable[[], bool] | None = None,
@@ -46,6 +47,7 @@ class HandsFreeVoiceLoop:
     ) -> None:
         self._on_utterance = on_utterance
         self._on_state = on_state
+        self._on_barge_in = on_barge_in
         self._is_waiting_approval = is_waiting_approval
         self._on_approval_utterance = on_approval_utterance
         self._is_paused = is_paused
@@ -293,6 +295,11 @@ class HandsFreeVoiceLoop:
                     paused = bool(self._is_paused and self._is_paused())
                     if ev.kind == "start":
                         if not paused:
+                            if self._on_barge_in is not None:
+                                try:
+                                    self._on_barge_in()
+                                except Exception:
+                                    pass
                             self._emit("speech", "Hearing you…")
                     elif ev.kind == "end":
                         pcm = ev.pcm

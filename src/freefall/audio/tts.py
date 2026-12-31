@@ -425,6 +425,7 @@ class GeminiTTS:
         self._gen_lock = threading.Lock()
         self._play_gen: int = 0
         self._play_lock = threading.Lock()
+        self._active_stream: Any = None
         self._model_cooldowns: dict[str, float] = {}
         self.last_ms: float = 0.0
         self.last_backend: str = self.name
@@ -503,6 +504,12 @@ class GeminiTTS:
     def stop(self) -> None:
         self._bump_gen()
         self._stop_event.set()
+        stream, self._active_stream = self._active_stream, None
+        if stream is not None:
+            try:
+                stream.abort()
+            except Exception:
+                pass
         if sys.platform == "win32":
             try:
                 import winsound
@@ -595,14 +602,19 @@ class GeminiTTS:
                 dtype = {1: "int8", 2: "int16", 4: "int32"}.get(sampwidth)
                 if not dtype or not pcm:
                     raise ValueError("unsupported WAV format")
-                chunk_bytes = max(channels * sampwidth, int(rate * 0.08) * channels * sampwidth)
+                chunk_bytes = max(channels * sampwidth, int(rate * 0.04) * channels * sampwidth)
                 with sd.RawOutputStream(samplerate=rate, channels=channels, dtype=dtype) as stream:
-                    for off in range(0, len(pcm), chunk_bytes):
-                        if gen is not None and not self._is_current(gen):
-                            break
-                        if self._stop_event.is_set():
-                            break
-                        stream.write(pcm[off : off + chunk_bytes])
+                    self._active_stream = stream
+                    try:
+                        for off in range(0, len(pcm), chunk_bytes):
+                            if gen is not None and not self._is_current(gen):
+                                break
+                            if self._stop_event.is_set():
+                                break
+                            stream.write(pcm[off : off + chunk_bytes])
+                    finally:
+                        if self._active_stream is stream:
+                            self._active_stream = None
                 return
             except Exception:
                 pass

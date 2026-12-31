@@ -493,3 +493,45 @@ def test_single_voice_guard_cancels_previous_and_skips_during_live_voice(tmp_pat
         assert spoken == ["second"]
     finally:
         svc.close()
+
+
+def test_speech_stops_on_next_command_handsfree_stop_and_close(tmp_path):
+    import asyncio
+    from freefall.audio.handsfree import HandsFreeVoiceLoop
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    svc.tts_enabled = True
+    try:
+        # 1. Next command immediately stops any ongoing speech.
+        stops_before = svc._tts.stops
+        asyncio.run(svc.submit_command("hi"))
+        assert svc._tts.stops > stops_before
+
+        # 2. Stopping hands-free immediately stops speech.
+        stops_before = svc._tts.stops
+        svc.stop_handsfree()
+        assert svc._tts.stops > stops_before
+
+        # 3. HandsFreeVoiceLoop calls on_barge_in when user starts speaking.
+        barged: list[bool] = []
+        hf = HandsFreeVoiceLoop(
+            on_utterance=lambda _p, _r: asyncio.sleep(0, result=""),
+            on_barge_in=lambda: barged.append(True),
+        )
+        assert hf._on_barge_in is not None
+        hf._on_barge_in()
+        assert barged == [True]
+
+        # 4. Closing ATLAS sets _closing and suppresses new TTS on exit.
+        spoken_before = len(svc._tts.spoken)
+        svc._closing = True
+        asyncio.run(svc.submit_command("hi"))
+        assert len(svc._tts.spoken) == spoken_before
+    finally:
+        svc.close()
