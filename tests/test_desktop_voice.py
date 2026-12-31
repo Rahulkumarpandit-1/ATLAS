@@ -298,6 +298,9 @@ def test_stt_cloud_only_skips_local_and_orders_flash_preview(tmp_path, monkeypat
         warm_cands = svc._stt_candidates(cloud_only=True, allow_warm_local=True)
         assert warm_cands[-1] == "whisper:small"
         assert "whisper:small" not in svc._stt_candidates(cloud_only=True)
+        # Local offline models are NEVER excluded by cloud cooldowns.
+        svc._cooldowns.set("stt:whisper:small", 300.0)
+        assert "whisper:small" in svc._stt_candidates(cloud_only=False)
     finally:
         svc.close()
 

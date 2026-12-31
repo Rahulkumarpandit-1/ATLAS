@@ -480,19 +480,24 @@ class AgentCore:
         if groq_key:
             c = client(GROQ_BASE_URL)
             for model in self._groq_candidates():
-                resp = await c.post(
-                    f"{GROQ_BASE_URL}/chat/completions",
-                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-                    json={
-                        "model": model,
-                        "messages": messages,
-                        "tools": tools,
-                        "tool_choice": tool_choice,
-                        "max_tokens": 512,
-                        "temperature": 0.1,
-                    },
-                    timeout=httpx.Timeout(connect=10.0, read=30.0, write=15.0, pool=10.0),
-                )
+                try:
+                    resp = await c.post(
+                        f"{GROQ_BASE_URL}/chat/completions",
+                        headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                        json={
+                            "model": model,
+                            "messages": messages,
+                            "tools": tools,
+                            "tool_choice": tool_choice,
+                            "max_tokens": 512,
+                            "temperature": 0.1,
+                        },
+                        timeout=httpx.Timeout(connect=5.0, read=12.0, write=8.0, pool=5.0),
+                    )
+                except httpx.HTTPError as exc:
+                    self._set_model_cooldown(model, 45.0)
+                    last_err = f"Groq timeout ({model}): {type(exc).__name__}"
+                    continue
                 if resp.status_code in (429, 503):
                     self._set_model_cooldown(model, self._cooldown_seconds(resp))
                     last_err = f"Groq HTTP {resp.status_code} ({model}): {_safe_error_text(resp.content, 160)}"
@@ -535,7 +540,7 @@ class AgentCore:
                     last_err = f"Gemini timeout ({gm}): {type(exc).__name__}"
                     continue
                 if resp.status_code in (429, 503):
-                    self._set_model_cooldown(f"gemini:{gm}", min(90.0, self._cooldown_seconds(resp)))
+                    self._set_model_cooldown(f"gemini:{gm}", min(1800.0, self._cooldown_seconds(resp)))
                     last_err = f"Gemini HTTP {resp.status_code} ({gm}): {_safe_error_text(resp.content, 160)}"
                     continue
                 if resp.status_code < 400:

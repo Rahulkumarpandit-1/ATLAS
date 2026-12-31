@@ -25,7 +25,7 @@ import threading
 import time
 import wave
 from collections.abc import AsyncIterator
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 import httpx
 
@@ -407,6 +407,7 @@ class GeminiTTS:
         voice: str = "aoede",
         speed: float = 1.0,
         fallback: TTS | None = None,
+        cooldown_store: Any = None,
     ) -> None:
         self.model = model or self.DEFAULT_MODEL
         self.name = f"gemini:{self.model}"
@@ -419,6 +420,7 @@ class GeminiTTS:
         self.voice = (voice or "aoede").strip().casefold()
         self.speed = clamp_speed(speed)
         self._fallback = fallback
+        self._cooldown_store = cooldown_store
         self._stop_event = threading.Event()
         self._gen_lock = threading.Lock()
         self._play_gen: int = 0
@@ -457,10 +459,30 @@ class GeminiTTS:
         """Keep fallback voice gender locked to the user's selected voice (never flip female -> male)."""
         return "Microsoft David Desktop" if self._voice_gender() == "Male" else "Microsoft Zira Desktop"
 
+    def _is_model_cooling(self, model_name: str, now: float) -> bool:
+        if self._model_cooldowns.get(model_name, 0.0) > now:
+            return True
+        if self._cooldown_store is not None and self._cooldown_store.is_cooling(f"tts:{model_name}"):
+            return True
+        return False
+
+    def _set_model_cooldown(self, model_name: str, msg: str) -> None:
+        low = msg.lower()
+        seconds = 1800.0 if ("per day" in low or "rpd" in low) else 120.0
+        if m := re.search(r"(?:retry|try again) in\s+(?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?", msg, re.I):
+            if any(m.groups()):
+                seconds = max(
+                    30.0,
+                    min(7200.0, float(m.group(1) or 0) * 3600 + float(m.group(2) or 0) * 60 + float(m.group(3) or 0)),
+                )
+        self._model_cooldowns[model_name] = time.monotonic() + seconds
+        if self._cooldown_store is not None:
+            self._cooldown_store.set(f"tts:{model_name}", seconds)
+
     def _candidate_models(self) -> list[str]:
         now = time.monotonic()
         ordered = [self.model] + [m for m in self.FALLBACK_MODELS if m != self.model]
-        return [m for m in ordered if self._model_cooldowns.get(m, 0.0) <= now]
+        return [m for m in ordered if not self._is_model_cooling(m, now)]
 
     def _style_hint(self) -> str:
         if self.speed >= 1.25:
@@ -529,7 +551,7 @@ class GeminiTTS:
             f"{self.base_url}/interactions",
             headers={"x-goog-api-key": str(self._key), "Content-Type": "application/json"},
             json=payload,
-            timeout=httpx.Timeout(connect=8.0, read=25.0, write=10.0, pool=8.0),
+            timeout=httpx.Timeout(connect=6.0, read=18.0, write=8.0, pool=6.0),
         )
         if resp.status_code >= 400:
             raise ProviderError(
@@ -617,7 +639,7 @@ class GeminiTTS:
                 last_exc = exc
                 msg = str(exc).lower()
                 if "429" in msg or "rate limit" in msg or "quota" in msg:
-                    self._model_cooldowns[model_name] = time.monotonic() + (1800.0 if "per day" in msg else 120.0)
+                    self._set_model_cooldown(model_name, str(exc))
                     continue
                 if "no api key" in msg:
                     break
@@ -643,6 +665,7 @@ def make_tts(
     voice: str = "",
     speed: float = 1.0,
     fallback: TTS | None = None,
+    cooldown_store: Any = None,
 ) -> TTS:
     """Build a TTS backend from a config spec string."""
     raw = (spec or "off").strip()
@@ -661,6 +684,7 @@ def make_tts(
             voice=voice or "aoede",
             speed=speed,
             fallback=fallback,
+            cooldown_store=cooldown_store,
         )
     if vendor == "openai":
         return OpenAITTS(

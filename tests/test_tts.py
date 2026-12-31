@@ -179,6 +179,26 @@ def test_gemini_tts_429_stays_on_same_voice_and_matches_fallback_gender(monkeypa
     tts.voice = "achird"
     assert tts._matching_fallback_voice() == "Microsoft David Desktop"
 
+    # 4. CooldownStore persists tts:<model> across restarts.
+    from freefall.desktop.cooldowns import CooldownStore
+
+    class _MemStore:
+        def __init__(self):
+            self.data: dict[str, float] = {}
+
+        def is_cooling(self, key: str) -> bool:
+            return key in self.data
+
+        def set(self, key: str, seconds: float) -> None:
+            self.data[key] = seconds
+
+    store = _MemStore()
+    tts2 = GeminiTTS("gemini-3.8-flash-lite-tts", "dummy-key", voice="aoede", cooldown_store=store)
+    tts2._set_model_cooldown("gemini-3.8-flash-lite-tts", "Rate limit exceeded (retry in 2h10m)")
+    assert "tts:gemini-3.8-flash-lite-tts" in store.data
+    assert store.data["tts:gemini-3.8-flash-lite-tts"] == 7200.0  # capped at 2h
+    assert tts2._candidate_models() == ["gemini-3.8-flash-tts"]
+
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows System.Speech only")
 def test_windows_tts_lists_voices_and_closes():

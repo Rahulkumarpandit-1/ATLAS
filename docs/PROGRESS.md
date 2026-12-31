@@ -448,6 +448,13 @@
   - `src/freefall/audio/tts.py`: added `FALLBACK_MODELS` (`gemini-3.8-flash-tts` ↔ `gemini-3.8-flash-lite-tts`) with per-model `_model_cooldowns` so a `429` keeps the **exact same neural voice** instead of dropping to SAPI, and added `_matching_fallback_voice()` so offline fallback strictly locks gender (`Microsoft Zira Desktop` for female, `Microsoft David Desktop` for male).
   - `src/freefall/desktop/service.py`: initialized Windows fallback in `_build_tts()` with the gender-matched voice up front.
   - Added `test_gemini_tts_429_stays_on_same_voice_and_matches_fallback_gender`. Verified `test_tts.py`, `test_desktop_voice.py`, `test_live_voice.py`: **23 passed, 1 warning in 16.06 s**.
+- Eliminated 10–35 s `429` cooldown stalls & local-STT cooldown bug (2026-12-31):
+  - Live profiled every endpoint: `gpt-oss-120b` (`429`, `9,170 ms`), `gpt-oss-20b` (`429`, `11,435 ms`), **`qwen/qwen3.8-27b` (`200 OK`, `664 ms`)**, `gemini-3-flash-preview` (`429`, `4,219 ms`), `gemini-3.8-flash-lite-tts` (`429`, `9,831 ms`), `gemini-3.8-flash-tts` (`200 OK`, `13,678 ms`).
+  - `src/freefall/desktop/service.py`: stopped cooling down local offline STT models (`whisper:*`, `parakeet:*`, `canary:*`) in `_stt_cooldowns`/`CooldownStore`, ignored stale local entries in `_stt_candidates()`, and passed `cooldown_store=self._cooldowns` to `GeminiTTS`.
+  - `src/freefall/audio/tts.py`: persisted `tts:<model>` cooldowns in `CooldownStore` (parsing `retry in XhYmZs`, capped at `7200 s`) and tightened `GeminiTTS` timeouts (`connect=6s, read=18s`).
+  - `src/freefall/desktop/agent.py`: tightened Groq timeout (`connect=5s, read=12s`) with `httpx.HTTPError` failover and raised Gemini `429` cooldown cap from `90 s` → `1800 s`.
+  - Cleaned bogus `stt:whisper:small` entry from `~/.freefall/provider_cooldowns.json` and seeded live `tts:gemini-3.8-flash-lite-tts` + `chat:gemini:gemini-3-flash-preview` cooldowns.
+  - Verified `test_tts.py`, `test_desktop_voice.py`, `test_computer_use.py`, `test_live_voice.py`: **36 passed, 1 warning in 22.95 s**.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

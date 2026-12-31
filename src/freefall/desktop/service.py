@@ -336,7 +336,7 @@ class DesktopService:
             fallback = WindowsSystemSpeechTTS(voice=fb_voice, speed=speed)
         if spec.startswith("gemini:"):
             self.hydrate_vault_keys()
-        return make_tts(spec, self.cfg, voice=voice, speed=speed, fallback=fallback)
+        return make_tts(spec, self.cfg, voice=voice, speed=speed, fallback=fallback, cooldown_store=self._cooldowns)
 
     def _save_prefs(self) -> None:
         if not self.use_vault:
@@ -413,7 +413,8 @@ class DesktopService:
         active = [
             s
             for s in ordered
-            if self._stt_cooldowns.get(s, 0.0) <= now and not self._cooldowns.is_cooling(f"stt:{s}")
+            if s.startswith(("whisper:", "parakeet:", "canary:"))
+            or (self._stt_cooldowns.get(s, 0.0) <= now and not self._cooldowns.is_cooling(f"stt:{s}"))
         ]
         if active:
             return active
@@ -475,8 +476,10 @@ class DesktopService:
                                 30.0,
                                 min(3600.0, float(m.group(1) or 0) * 3600 + float(m.group(2) or 0) * 60 + float(m.group(3) or 0)),
                             )
-                    self._stt_cooldowns[spec] = time.monotonic() + cooldown
-                    self._cooldowns.set(f"stt:{spec}", cooldown)
+                    # Never cool down local offline models — they have no API quota!
+                    if not is_local:
+                        self._stt_cooldowns[spec] = time.monotonic() + cooldown
+                        self._cooldowns.set(f"stt:{spec}", cooldown)
                     last_exc = exc
                     continue
                 raise
