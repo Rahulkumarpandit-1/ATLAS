@@ -1,10 +1,12 @@
-"""Transparent click-through Windows visual annotation overlay ("Draw" reticle).
+"""Hollow click-through Windows visual highlight overlay ("Draw" feedback).
 
-Matches Skydive's visual target feedback with zero new dependencies:
-- Layered, topmost, click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE`)
-  so it NEVER steals focus or blocks mouse clicks.
-- Briefly draws a glowing bounding rectangle or target ring + label around the
-  control ATLAS is about to click or point out ("show me where X is").
+Safety & visual guarantees (fixes fullscreen black-screen & click-blocking bug):
+- NEVER creates a fullscreen window or uses Tkinter `-transparentcolor` chroma-key
+  (which can render solid black on Windows 11 DWM and intercept clicks as `'tk'`).
+- Draws 4 tiny 3px-thick hollow border strips (top, bottom, left, right) framing
+  the target — the center `(x, y)` and the rest of the desktop stay 100% open.
+- Applies `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+  WS_EX_NOACTIVATE` to the TRUE top-level Win32 HWND (`GetParent(winfo_id())`).
 - Safe no-op on non-Windows or headless environments.
 """
 
@@ -16,11 +18,17 @@ import threading
 import time
 from typing import Any
 
-_CHROMA_KEY = "#010203"
+
+def _real_top_hwnd(user32: Any, widget_hwnd: int) -> int:
+    try:
+        parent = int(user32.GetParent(widget_hwnd))
+        return parent if parent else int(widget_hwnd)
+    except Exception:
+        return int(widget_hwnd)
 
 
 class DrawOverlay:
-    """Thread-safe click-through annotation overlay on the primary display."""
+    """Thread-safe hollow border highlight overlay on the primary display."""
 
     def __init__(self) -> None:
         self._cmd_q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=32)
@@ -47,8 +55,8 @@ class DrawOverlay:
         y: float,
         *,
         label: str = "",
-        radius: int = 28,
-        duration_s: float = 1.15,
+        radius: int = 24,
+        duration_s: float = 0.65,
         color: str = "#38bdf8",
     ) -> None:
         self._enqueue(
@@ -58,10 +66,9 @@ class DrawOverlay:
                 "y0": int(round(y - radius)),
                 "x1": int(round(x + radius)),
                 "y1": int(round(y + radius)),
-                "shape": "oval",
-                "label": (label or "")[:48],
+                "label": (label or "")[:40],
                 "color": color,
-                "duration_s": max(0.3, min(6.0, float(duration_s))),
+                "duration_s": max(0.25, min(4.0, float(duration_s))),
             }
         )
 
@@ -73,10 +80,10 @@ class DrawOverlay:
         h: float,
         *,
         label: str = "",
-        duration_s: float = 1.4,
+        duration_s: float = 0.9,
         color: str = "#38bdf8",
     ) -> None:
-        pad = 4
+        pad = 3
         self._enqueue(
             {
                 "op": "rect",
@@ -84,10 +91,9 @@ class DrawOverlay:
                 "y0": int(round(y - pad)),
                 "x1": int(round(x + max(16, w) + pad)),
                 "y1": int(round(y + max(16, h) + pad)),
-                "shape": "rect",
-                "label": (label or "")[:48],
+                "label": (label or "")[:40],
                 "color": color,
-                "duration_s": max(0.3, min(6.0, float(duration_s))),
+                "duration_s": max(0.25, min(4.0, float(duration_s))),
             }
         )
 
@@ -106,7 +112,7 @@ class DrawOverlay:
             except queue.Empty:
                 pass
 
-    def _make_click_through(self, hwnd: int) -> None:
+    def _make_click_through(self, widget_hwnd: int) -> None:
         try:
             import ctypes
 
@@ -117,6 +123,7 @@ class DrawOverlay:
             WS_EX_TOOLWINDOW = 0x00000080
             WS_EX_NOACTIVATE = 0x08000000
             user32 = ctypes.WinDLL("user32", use_last_error=True)
+            hwnd = _real_top_hwnd(user32, widget_hwnd)
             style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             user32.SetWindowLongW(
                 hwnd,
@@ -134,22 +141,56 @@ class DrawOverlay:
             return
 
         root = tk.Tk()
-        root.overrideredirect(True)
-        root.attributes("-topmost", True)
-        root.attributes("-transparentcolor", _CHROMA_KEY)
-        root.configure(bg=_CHROMA_KEY)
+        root.title("ATLAS Highlight")
+        root.withdraw()
+
+        bars: list[Any] = []
+        for _ in range(4):
+            w = tk.Toplevel(root)
+            w.title("ATLAS Highlight")
+            w.overrideredirect(True)
+            w.attributes("-topmost", True)
+            try:
+                w.attributes("-alpha", 0.92)
+            except Exception:
+                pass
+            w.withdraw()
+            bars.append(w)
 
         sw = root.winfo_screenwidth()
         sh = root.winfo_screenheight()
-        root.geometry(f"{sw}x{sh}+0+0")
-
-        canvas = tk.Canvas(root, width=sw, height=sh, bg=_CHROMA_KEY, highlightthickness=0)
-        canvas.pack(fill="both", expand=True)
-        root.update_idletasks()
-        self._make_click_through(root.winfo_id())
-        root.withdraw()
-
         hide_at: list[float] = [0.0]
+        thickness = 3
+
+        def _hide_all() -> None:
+            for b in bars:
+                try:
+                    b.withdraw()
+                except Exception:
+                    pass
+            hide_at[0] = 0.0
+
+        def _show_frame(x0: int, y0: int, x1: int, y1: int, color: str, duration_s: float) -> None:
+            x0 = max(0, min(sw - 6, x0))
+            y0 = max(0, min(sh - 6, y0))
+            x1 = max(x0 + 8, min(sw, x1))
+            y1 = max(y0 + 8, min(sh, y1))
+            w = x1 - x0
+            h = y1 - y0
+            geoms = (
+                f"{w}x{thickness}+{x0}+{y0}",                      # top edge
+                f"{w}x{thickness}+{x0}+{max(0, y1 - thickness)}",  # bottom edge
+                f"{thickness}x{h}+{x0}+{y0}",                      # left edge
+                f"{thickness}x{h}+{max(0, x1 - thickness)}+{y0}",  # right edge
+            )
+            for b, g in zip(bars, geoms):
+                b.configure(bg=color)
+                b.geometry(g)
+                b.deiconify()
+                b.update_idletasks()
+                self._make_click_through(b.winfo_id())
+                b.attributes("-topmost", True)
+            hide_at[0] = time.monotonic() + duration_s
 
         def _poll() -> None:
             if not self._running:
@@ -167,35 +208,20 @@ class DrawOverlay:
                         root.destroy()
                         return
                     if op == "clear":
-                        canvas.delete("all")
-                        root.withdraw()
-                        hide_at[0] = 0.0
+                        _hide_all()
                     elif op == "rect":
-                        canvas.delete("all")
-                        x0, y0, x1, y1 = cmd["x0"], cmd["y0"], cmd["x1"], cmd["y1"]
-                        color = str(cmd.get("color") or "#38bdf8")
-                        if cmd.get("shape") == "oval":
-                            canvas.create_oval(x0 - 2, y0 - 2, x1 + 2, y1 + 2, outline="#0f172a", width=6)
-                            canvas.create_oval(x0, y0, x1, y1, outline=color, width=3)
-                        else:
-                            canvas.create_rectangle(x0 - 2, y0 - 2, x1 + 2, y1 + 2, outline="#0f172a", width=6)
-                            canvas.create_rectangle(x0, y0, x1, y1, outline=color, width=3)
-                        label = str(cmd.get("label") or "").strip()
-                        if label:
-                            tx = max(8, min(sw - 220, x0))
-                            ty = y0 - 26 if y0 > 32 else y1 + 8
-                            canvas.create_rectangle(tx - 4, ty - 2, tx + len(label) * 7 + 8, ty + 20, fill="#0f172a", outline=color, width=1)
-                            canvas.create_text(tx + 2, ty + 9, text=label, fill="#f8fafc", anchor="w", font=("Segoe UI", 9, "bold"))
-                        root.deiconify()
-                        root.attributes("-topmost", True)
-                        self._make_click_through(root.winfo_id())
-                        hide_at[0] = time.monotonic() + float(cmd.get("duration_s", 1.2))
+                        _show_frame(
+                            int(cmd["x0"]),
+                            int(cmd["y0"]),
+                            int(cmd["x1"]),
+                            int(cmd["y1"]),
+                            str(cmd.get("color") or "#38bdf8"),
+                            float(cmd.get("duration_s", 0.65)),
+                        )
             except queue.Empty:
                 pass
             if hide_at[0] and time.monotonic() >= hide_at[0]:
-                canvas.delete("all")
-                root.withdraw()
-                hide_at[0] = 0.0
+                _hide_all()
             root.after(40, _poll)
 
         root.after(40, _poll)

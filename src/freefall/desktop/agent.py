@@ -577,9 +577,9 @@ class AgentCore:
             approved = await self._ask(task, tool_name, f"Click risky control: {label}", args or {})
             if not approved:
                 return {"ok": False, "error": "user denied risky click"}
-        # Visual target reticle ("Draw" feedback) + suppress mouse-move override during our click.
+        # Ensure no visual highlight sits over (x, y) BEFORE reading state or clicking.
         try:
-            get_draw_overlay().highlight_point(x, y, label=label[:36], duration_s=0.95)
+            get_draw_overlay().clear()
         except Exception:
             pass
         if self._override_watcher is not None:
@@ -593,6 +593,11 @@ class AgentCore:
             after_state = await asyncio.to_thread(uia_fast.element_state_at, x, y)
         finally:
             self._acting = False
+        # Flash crisp hollow confirmation border AFTER clicking & verifying (never blocks click!).
+        try:
+            get_draw_overlay().highlight_point(x, y, duration_s=0.5)
+        except Exception:
+            pass
         uia_changed, uia_note = uia_fast.diff_element_state(before_state, after_state)
         verified_changed: bool | None
         if uia_changed is True or region_changed is True:

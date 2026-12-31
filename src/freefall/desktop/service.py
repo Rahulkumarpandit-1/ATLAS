@@ -856,7 +856,7 @@ class DesktopService:
                         task.fail("Denied by user")
                         return {"ok": False, "error": "denied by user"}
                     task.complete("Approved")
-                get_draw_overlay().highlight_point(x, y, label=el_label[:36], duration_s=0.95)
+                get_draw_overlay().clear()
                 before_patch = await asyncio.to_thread(computer_use.capture_region_gray, x, y)
                 res = await asyncio.to_thread(
                     computer_use.click_at,
@@ -866,6 +866,7 @@ class DesktopService:
                     double=bool(args.get("double", False)),
                 )
                 changed, _delta = await asyncio.to_thread(computer_use.verify_region_changed, before_patch, x, y)
+                get_draw_overlay().highlight_point(x, y, duration_s=0.5)
                 res["screen_changed"] = changed
                 res["label"] = el_label
                 return res
@@ -879,7 +880,7 @@ class DesktopService:
                 d = displays[0]
                 x = d.x + float(args.get("x", 0)) / 1000.0 * d.width_pt
                 y = d.y + float(args.get("y", 0)) / 1000.0 * d.height_pt
-                get_draw_overlay().highlight_point(x, y, label=label[:36], duration_s=0.95)
+                get_draw_overlay().clear()
                 before_patch = await asyncio.to_thread(computer_use.capture_region_gray, x, y)
                 res = await asyncio.to_thread(
                     computer_use.click_at,
@@ -889,6 +890,7 @@ class DesktopService:
                     double=bool(args.get("double", False)),
                 )
                 changed, _delta = await asyncio.to_thread(computer_use.verify_region_changed, before_patch, x, y)
+                get_draw_overlay().highlight_point(x, y, duration_s=0.5)
                 res["screen_changed"] = changed
                 return res
 
@@ -901,8 +903,9 @@ class DesktopService:
                         d = displays[0]
                         px = d.x + float(args["x"]) / 1000.0 * d.width_pt
                         py = d.y + float(args["y"]) / 1000.0 * d.height_pt
-                        get_draw_overlay().highlight_point(px, py, label=label[:32] or "Field", duration_s=0.8)
+                        get_draw_overlay().clear()
                         await asyncio.to_thread(computer_use.click_at, px, py)
+                        get_draw_overlay().highlight_point(px, py, duration_s=0.45)
                 return await asyncio.to_thread(
                     computer_use.type_text,
                     str(args.get("text", "")),
@@ -2256,13 +2259,13 @@ class DesktopService:
             return f"Cancelled: {err}" if "denied" in err.lower() else f"Failed: {err}", "error"
 
         task.mark_completed("direct_ui")
-        verify_note = str(res.get("uia_verification") or "")
+        short_label = grounded["label"][:70]
         if res.get("screen_changed") is False:
-            reply = f"Clicked '{grounded['label']}', but the control looked unchanged. {verify_note}".strip()
-        elif verify_note:
-            reply = f"Clicked '{grounded['label']}' ({verify_note})."
+            reply = f"Clicked '{short_label}', but nothing changed on screen."
+        elif "tab" in text.casefold():
+            reply = f"Switched to '{short_label}'."
         else:
-            reply = f"Clicked '{grounded['label']}'."
+            reply = f"Clicked '{short_label}'."
         task.complete(reply)
         return reply, f"direct-vision ({grounded['source']} · {plan.get('vision_ms', 0):.0f} ms)"
 
