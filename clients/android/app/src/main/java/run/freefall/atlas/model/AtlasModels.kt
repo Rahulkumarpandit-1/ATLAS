@@ -37,7 +37,8 @@ data class TaskItem(
 /** Host endpoint metadata (tokens belong strictly in Android Keystore, never here). */
 data class PairedHostConfig(
     val host: String = "",
-    val port: Int = 8765,
+    val port: Int = 8790,
     val certFingerprintSha256: String = "",
     val deviceId: String = "",
+    val useTls: Boolean = true,
 )

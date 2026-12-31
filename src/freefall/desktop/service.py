@@ -34,12 +34,12 @@ from ..audio.vad import rms_dbfs
 from ..config import Config, load_config
 from ..memory import MemoryError, MemoryStore
 from ..redact import redact
-from ..server.pairing import PairingError, PairingRegistry
+from ..server.pairing import PairingRegistry
 from ..tasks.state import TaskExecution, TaskState
 from ..tools import windows_ops
 from ..typed_text import scrub as scrub_typed
 from . import computer_use
-from .agent import DEFAULT_GROQ_MODEL, FAST_GROQ_MODEL, AgentCore, PendingApproval
+from .agent import DEFAULT_GROQ_MODEL, AgentCore, PendingApproval
 from . import safety_probe
 from .context import ContextEngine
 from .context_watcher import ContextWatcher
@@ -86,8 +86,6 @@ from .patterns import (
     TTS_SPEED_RE as _TTS_SPEED_RE,
     TTS_START_SPEAK_RE as _TTS_START_SPEAK_RE,
     TTS_STOP_SPEAK_RE as _TTS_STOP_SPEAK_RE,
-    VOICE_APPROVE_PHRASES as _VOICE_APPROVE_PHRASES,
-    VOICE_DENY_PHRASES as _VOICE_DENY_PHRASES,
     VOICE_SLEEP_RE as _VOICE_SLEEP_RE,
     VOICE_WAKE_RE as _VOICE_WAKE_RE,
     WAKE_STT_PROMPT as _WAKE_STT_PROMPT,
@@ -781,7 +779,6 @@ class DesktopService:
 
     async def handle_live_direct_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         """Execute a direct Gemini 4 Live action in ONE hop with full safety gates."""
-        from . import uia_fast
 
         label = str(args.get("label") or args.get("title") or args.get("name") or "")
         verdict = await safety_probe.probe_action_with_monitor(name, args, label=label)

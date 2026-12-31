@@ -180,7 +180,6 @@ def test_gemini_tts_429_stays_on_same_voice_and_matches_fallback_gender(monkeypa
     assert tts._matching_fallback_voice() == "Microsoft David Desktop"
 
     # 4. CooldownStore persists tts:<model> across restarts.
-    from freefall.desktop.cooldowns import CooldownStore
 
     class _MemStore:
         def __init__(self):

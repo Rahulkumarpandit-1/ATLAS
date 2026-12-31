@@ -30,7 +30,6 @@ from typing import Any
 
 import httpx
 
-from ..capture.backends import make_backend
 from ..capture.displays_win import list_displays
 from ..capture.gate import encode_jpeg
 from ..config import Config

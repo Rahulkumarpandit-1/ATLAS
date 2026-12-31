@@ -11,6 +11,10 @@ Security model:
 
 from __future__ import annotations
 
+import datetime
+import hashlib
+import ipaddress
+from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
@@ -19,6 +23,63 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from ..server.pairing import PairingError, PairingRegistry
+
+
+def ensure_lan_tls_cert(cert_dir: str | Path, *, host_ip: str = "127.0.0.1") -> tuple[Path, Path, str]:
+    """Ensure a local self-signed ECDSA P-256 TLS cert exists for LAN HTTPS.
+
+    Uses already-pinned `cryptography` (zero new deps). Returns
+    `(cert_path, key_path, leaf_sha256_hex)` so the Android companion app can
+    pin the exact SHA-256 fingerprint via `AtlasLanClient`.
+    """
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    out = Path(cert_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    cert_path = out / "lan_cert.pem"
+    key_path = out / "lan_key.pem"
+    if cert_path.is_file() and key_path.is_file():
+        cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+        fp = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+        return cert_path, key_path, fp
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    now = datetime.datetime.now(datetime.timezone.utc)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ATLAS Local LAN Bridge")])
+    san_entries: list[x509.GeneralName] = [
+        x509.DNSName("localhost"),
+        x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+    ]
+    try:
+        ip = ipaddress.ip_address(host_ip.strip())
+        if ip != ipaddress.ip_address("127.0.0.1"):
+            san_entries.append(x509.IPAddress(ip))
+    except ValueError:
+        pass
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=365))
+        .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_path.write_bytes(
+        key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    fp = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).hexdigest()
+    return cert_path, key_path, fp
 
 
 def _extract_bearer(request: Request) -> str:

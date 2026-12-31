@@ -12,7 +12,7 @@ from freefall.desktop.agent import AgentCore
 from freefall.desktop.context import ContextEngine
 from freefall.desktop.watchdog import SystemWatchdog
 from freefall.memory import MemoryStore
-from freefall.server.lan_bridge import create_lan_bridge_app
+from freefall.server.lan_bridge import create_lan_bridge_app, ensure_lan_tls_cert
 from freefall.tasks.state import TaskExecution, TaskState
 from freefall.tools.windows_ops import WindowEntry
 
@@ -127,3 +127,12 @@ def test_verified_click_auto_learns_scoped_ui_hint_and_records_failures(monkeypa
         assert "gsk_" not in agent.recent_failures[0]["error"]
     finally:
         mem.close()
+
+
+def test_ensure_lan_tls_cert_creates_and_reuses_pinned_fingerprint(tmp_path):
+    cert_path, key_path, fp1 = ensure_lan_tls_cert(tmp_path / "tls", host_ip="192.168.1.50")
+    assert cert_path.is_file() and key_path.is_file()
+    assert len(fp1) == 64 and all(c in "0123456789abcdef" for c in fp1)
+    # Second call reuses the same cert & exact SHA-256 fingerprint for Android pinning.
+    cert_path2, key_path2, fp2 = ensure_lan_tls_cert(tmp_path / "tls", host_ip="192.168.1.50")
+    assert cert_path2 == cert_path and key_path2 == key_path and fp2 == fp1

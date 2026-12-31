@@ -1,5 +1,6 @@
 package run.freefall.atlas.ui
 
+import android.content.Context
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,16 +19,19 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
@@ -39,12 +43,14 @@ import run.freefall.atlas.model.PairedHostConfig
 import run.freefall.atlas.model.TaskItem
 import run.freefall.atlas.model.TaskState
 import run.freefall.atlas.net.AtlasLanClient
+import run.freefall.atlas.security.AtlasKeystore
+import run.freefall.atlas.security.StoredPairing
 
 private val AtlasDarkColors = darkColorScheme()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AtlasApp() {
+fun AtlasApp(context: Context? = null) {
     val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf(0) }
     var mode by remember { mutableStateOf(ConnectionMode.DISCONNECTED) }
@@ -55,10 +61,27 @@ fun AtlasApp() {
     var hostPort by remember { mutableStateOf("8790") }
     var pairingCode by remember { mutableStateOf("") }
     var deviceId by remember { mutableStateOf("") }
-    // Runtime-only bearer token (persist in Android Keystore when finalizing release build).
+    // Encrypted inside Android Keystore via AtlasKeystore (AES-256-GCM).
     var deviceToken by remember { mutableStateOf("") }
+    var useTls by remember { mutableStateOf(true) }
+    var certPin by remember { mutableStateOf("") }
     var statusNote by remember { mutableStateOf("Not paired yet.") }
     var pendingSummary by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(context) {
+        if (context != null) {
+            val saved = withContext(Dispatchers.IO) { AtlasKeystore.loadPairing(context) }
+            hostIp = saved.host
+            hostPort = saved.port
+            deviceId = saved.deviceId
+            deviceToken = saved.token
+            useTls = saved.useTls
+            certPin = saved.certFingerprintSha256
+            if (saved.deviceId.isNotBlank() && saved.token.isNotBlank()) {
+                statusNote = "Loaded encrypted pairing from Android Keystore."
+            }
+        }
+    }
 
     val messages = remember { mutableStateListOf<ChatEntry>() }
     val tasks = remember { mutableStateListOf<TaskItem>() }
@@ -67,7 +90,13 @@ fun AtlasApp() {
     fun lanClient(): AtlasLanClient {
         val portNum = hostPort.toIntOrNull() ?: 8790
         return AtlasLanClient(
-            PairedHostConfig(host = hostIp.trim(), port = portNum, deviceId = deviceId.trim()),
+            PairedHostConfig(
+                host = hostIp.trim(),
+                port = portNum,
+                certFingerprintSha256 = certPin.trim(),
+                deviceId = deviceId.trim(),
+                useTls = useTls,
+            ),
             tokenProvider = { deviceToken },
         )
     }
@@ -243,17 +272,50 @@ fun AtlasApp() {
                             }
                         }) { Text("Request Pairing") }
                         OutlinedTextField(value = deviceId, onValueChange = { deviceId = it }, label = { Text("Paired Device ID") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        OutlinedTextField(value = deviceToken, onValueChange = { deviceToken = it }, label = { Text("Device Bearer Token (Keystore in prod)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        Button(onClick = {
-                            scope.launch {
-                                runCatching { withContext(Dispatchers.IO) { lanClient().status() } }
-                                    .onSuccess {
-                                        mode = ConnectionMode.REMOTE_WINDOWS
-                                        statusNote = "Connected: PC state=${it.optString("assistant_state")}"
+                        OutlinedTextField(value = deviceToken, onValueChange = { deviceToken = it }, label = { Text("Device Bearer Token (stored in Keystore)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Require HTTPS (TLS)")
+                            Switch(checked = useTls, onCheckedChange = { useTls = it })
+                        }
+                        if (useTls) {
+                            OutlinedTextField(value = certPin, onValueChange = { certPin = it }, label = { Text("Server Cert SHA-256 Pin (for self-signed LAN TLS)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                scope.launch {
+                                    runCatching { withContext(Dispatchers.IO) { lanClient().status() } }
+                                        .onSuccess {
+                                            if (context != null) {
+                                                withContext(Dispatchers.IO) {
+                                                    AtlasKeystore.savePairing(
+                                                        context,
+                                                        StoredPairing(hostIp, hostPort, deviceId, deviceToken, useTls, certPin),
+                                                    )
+                                                }
+                                            }
+                                            mode = ConnectionMode.REMOTE_WINDOWS
+                                            statusNote = "Connected & saved in Keystore: PC state=${it.optString("assistant_state")}"
+                                        }
+                                        .onFailure { statusNote = "Connect error: ${it.message}" }
+                                }
+                            }) { Text("Connect & Save") }
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    if (context != null) {
+                                        withContext(Dispatchers.IO) { AtlasKeystore.clearPairing(context) }
                                     }
-                                    .onFailure { statusNote = "Connect error: ${it.message}" }
-                            }
-                        }) { Text("Connect to Windows PC") }
+                                    deviceId = ""
+                                    deviceToken = ""
+                                    certPin = ""
+                                    mode = ConnectionMode.DISCONNECTED
+                                    statusNote = "Cleared Keystore pairing."
+                                }
+                            }) { Text("Forget") }
+                        }
                         Text(statusNote, style = MaterialTheme.typography.bodySmall)
                     }
                 }

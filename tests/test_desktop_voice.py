@@ -412,7 +412,6 @@ def test_natural_voice_settings_and_tts_toggle(tmp_path, monkeypatch):
 
 def test_agent_set_atlas_settings_tool_calls_service(tmp_path, monkeypatch):
     import asyncio
-    from freefall.desktop.agent import AgentCore
     from freefall.tasks.state import TaskExecution, TaskState
 
     svc = DesktopService(
