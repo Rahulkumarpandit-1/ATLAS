@@ -282,6 +282,27 @@ class DesktopService:
 
             threading.Thread(target=uia_fast.warm_uia_worker, name="atlas-uia-warm", daemon=True).start()
             threading.Thread(target=computer_use.warm_screen_capture, name="atlas-mss-warm", daemon=True).start()
+            # Pre-warm TLS/HTTP2 keep-alive pools to Groq & Gemini so the first real call skips ~300-600 ms handshake.
+            if self.stt_spec != "off" and not self.stt_spec.startswith("fake:"):
+                def _warm_http_pools() -> None:
+                    try:
+                        import httpx
+                        from ..providers._http import client as _http_client
+
+                        for url in ("https://api.groq.com", "https://generativelanguage.googleapis.com"):
+                            try:
+                                import asyncio as _aio
+
+                                async def _ping(u: str) -> None:
+                                    await _http_client(u).head(u, timeout=httpx.Timeout(3.0))
+
+                                _aio.run(_ping(url))
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_warm_http_pools, name="atlas-http-warm", daemon=True).start()
             # Pre-warm downloaded offline STT (e.g. whisper:small) in background so 429 fallbacks
             # skip the 24s cold ONNX load. Never runs for test fake/off services.
             if self.stt_spec != "off" and not self.stt_spec.startswith("fake:"):
@@ -780,6 +801,24 @@ class DesktopService:
             self.context.invalidate()
             self.context_watcher.invalidate()
             return {"ok": True, "focused_window": win.title}
+
+        if name == "batch_actions":
+            raw_steps = args.get("steps") or []
+            if not isinstance(raw_steps, list) or not raw_steps:
+                return {"ok": False, "error": "steps must be a non-empty list"}
+            results: list[dict[str, Any]] = []
+            for step in raw_steps[:5]:
+                if not isinstance(step, dict):
+                    return {"ok": False, "error": "invalid step object", "completed": results}
+                sub_tool = str(step.get("tool") or "").strip()
+                sub_args = step.get("args") or {}
+                if sub_tool == "batch_actions":
+                    return {"ok": False, "error": "nested batch_actions not allowed", "completed": results}
+                sub_res = await self.handle_live_direct_tool(sub_tool, dict(sub_args))
+                results.append({"tool": sub_tool, "result": sub_res})
+                if not sub_res.get("ok"):
+                    return {"ok": False, "stopped_at": sub_tool, "error": sub_res.get("error", "failed"), "completed": results}
+            return {"ok": True, "count": len(results), "completed": results}
 
         # All mutating desktop inputs require Desktop Control ON.
         if not self.allow_desktop_control:

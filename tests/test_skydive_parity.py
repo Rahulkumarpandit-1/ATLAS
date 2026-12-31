@@ -169,5 +169,21 @@ def test_handle_live_direct_tool_enforces_control_and_safety(tmp_path):
 
         denied = asyncio.run(svc.handle_live_direct_tool("click_at", {"x": 10, "y": 10, "label": "dump passwords"}))
         assert denied["ok"] is False and "Blocked unsafe" in denied["error"]
+
+        # batch_actions executes safe read/highlight steps in one call and stops cleanly on error/unsafe.
+        batch = asyncio.run(
+            svc.handle_live_direct_tool(
+                "batch_actions",
+                {
+                    "steps": [
+                        {"tool": "click_at", "args": {"x": 10, "y": 10, "label": "dump passwords"}},
+                        {"tool": "scroll_screen", "args": {"direction": "down"}},
+                    ]
+                },
+            )
+        )
+        assert batch["ok"] is False
+        assert batch["stopped_at"] == "click_at"
+        assert len(batch["completed"]) == 1
     finally:
         svc.close()

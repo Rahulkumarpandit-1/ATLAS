@@ -158,6 +158,27 @@ LIVE_TOOLS: tuple[ToolSpec, ...] = (
         },
     ),
     ToolSpec(
+        name="batch_actions",
+        description="Execute 2-5 safe direct actions in sequence in ONE round-trip (stops immediately on error or risky approval). Faster than calling tools one by one.",
+        parameters={
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "tool": {"type": "string"},
+                            "args": {"type": "object"},
+                        },
+                        "required": ["tool"],
+                    },
+                }
+            },
+            "required": ["steps"],
+        },
+    ),
+    ToolSpec(
         name="execute_desktop_command",
         description="Run web research, YouTube, files, screenshots, memory, or multi-step workflows via ATLAS with full safety gates.",
         parameters={
@@ -188,6 +209,7 @@ _DIRECT_TOOL_NAMES = frozenset(
         "scroll_screen",
         "open_app",
         "switch_window",
+        "batch_actions",
     }
 )
 

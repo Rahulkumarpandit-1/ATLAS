@@ -434,14 +434,29 @@ def click_at(x: float, y: float, *, button: str = "left", double: bool = False) 
         raise ValueError(f"unsupported mouse button: {button!r}")
     b = _win_backend()
     b.post(OSEvent("mouse_move", x=x, y=y))
-    time.sleep(0.03)
+    time.sleep(0.008)
     b.post(OSEvent("mouse_down", x=x, y=y, button=button))
     b.post(OSEvent("mouse_up", x=x, y=y, button=button))
     if double:
-        time.sleep(0.06)
+        time.sleep(0.04)
         b.post(OSEvent("mouse_down", x=x, y=y, button=button))
         b.post(OSEvent("mouse_up", x=x, y=y, button=button))
     return {"ok": True, "clicked": {"x": x, "y": y, "button": button, "double": double}}
+
+
+def _get_mss_thread_local():
+    import threading
+    import mss
+
+    tl = getattr(_get_mss_thread_local, "_tl", None)
+    if tl is None:
+        tl = threading.local()
+        _get_mss_thread_local._tl = tl
+    inst = getattr(tl, "sct", None)
+    if inst is None:
+        inst = mss.mss()
+        tl.sct = inst
+    return inst
 
 
 def screen_fingerprint() -> bytes:
@@ -457,42 +472,50 @@ def screen_fingerprint() -> bytes:
     return hashlib.sha256(jpeg).digest()
 
 
-def verify_screen_changed(before: bytes, *, wait_s: float = 0.25) -> bool | None:
-    """Return True if the screen visually changed after an action, False if unchanged, None if unavailable."""
+def verify_screen_changed(before: bytes, *, wait_s: float = 0.22) -> bool | None:
+    """Adaptive check: returns True the instant the screen changes instead of sleeping the full window."""
     if not before:
         return None
-    time.sleep(wait_s)
-    after = screen_fingerprint()
-    if not after:
-        return None
-    return after != before
+    steps = (0.045, 0.065, 0.11) if wait_s >= 0.2 else (wait_s,)
+    for pause in steps:
+        time.sleep(pause)
+        after = screen_fingerprint()
+        if not after:
+            return None
+        if after != before:
+            return True
+    return False
 
 
 def capture_region_gray(x: float, y: float, *, radius: int = 90) -> Any | None:
-    """Capture a small grayscale patch centered on screen coordinate (x, y).
+    """Capture ONLY a small grayscale patch around (x, y) via native bbox grab (~3-5 ms warm).
 
-    Used to verify that the ACTUAL clicked control changed — ignores moving
-    videos, blinking cursors, or speaking rings elsewhere on screen.
+    Much faster than grabbing the entire 1920x1080 display and cropping.
     """
-    displays = list_displays()
-    if not displays:
+    from PIL import Image
+
+    r = max(24, int(radius))
+    cx = int(round(float(x)))
+    cy = int(round(float(y)))
+    left = max(0, cx - r)
+    top = max(0, cy - r)
+    width = r * 2
+    height = r * 2
+    try:
+        displays = list_displays()
+        if displays:
+            d = displays[0]
+            right_cap = int(d.x + d.width_pt)
+            bot_cap = int(d.y + d.height_pt)
+            left = max(int(d.x), min(right_cap - 4, left))
+            top = max(int(d.y), min(bot_cap - 4, top))
+            width = max(4, min(width, right_cap - left))
+            height = max(4, min(height, bot_cap - top))
+        sct = _get_mss_thread_local()
+        shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+        return Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX").convert("L")
+    except Exception:
         return None
-    d = displays[0]
-    if d.width_pt <= 0 or d.height_pt <= 0:
-        return None
-    backend = make_backend("mss")
-    img = backend.grab(d, 960)
-    sx = img.width / float(d.width_pt)
-    sy = img.height / float(d.height_pt)
-    cx = (float(x) - d.x) * sx
-    cy = (float(y) - d.y) * sy
-    rx = max(20.0, float(radius) * sx)
-    ry = max(20.0, float(radius) * sy)
-    left = max(0, min(img.width - 2, int(round(cx - rx))))
-    top = max(0, min(img.height - 2, int(round(cy - ry))))
-    right = max(left + 2, min(img.width, int(round(cx + rx))))
-    bottom = max(top + 2, min(img.height, int(round(cy + ry))))
-    return img.crop((left, top, right, bottom)).convert("L")
 
 
 def mean_patch_diff(before_img: Any | None, after_img: Any | None) -> float | None:
@@ -517,17 +540,23 @@ def verify_region_changed(
     *,
     radius: int = 90,
     threshold: float = 1.5,
-    wait_s: float = 0.28,
+    wait_s: float = 0.22,
 ) -> tuple[bool | None, float | None]:
-    """Check whether the local region around (x, y) visibly changed after an action."""
+    """Adaptive local-patch verification: returns as soon as pixels flip (~50 ms typical)."""
     if before_img is None:
         return None, None
-    time.sleep(wait_s)
-    after_img = capture_region_gray(x, y, radius=radius)
-    delta = mean_patch_diff(before_img, after_img)
-    if delta is None:
-        return None, None
-    return delta >= threshold, round(delta, 2)
+    steps = (0.04, 0.06, 0.12) if wait_s >= 0.2 else (wait_s,)
+    last_delta: float | None = None
+    for pause in steps:
+        time.sleep(pause)
+        after_img = capture_region_gray(x, y, radius=radius)
+        delta = mean_patch_diff(before_img, after_img)
+        if delta is None:
+            return None, None
+        last_delta = round(delta, 2)
+        if delta >= threshold:
+            return True, last_delta
+    return False, last_delta
 
 
 async def act_on_screen_gemini(
