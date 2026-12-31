@@ -50,8 +50,10 @@ from .live_voice import DEFAULT_LIVE_MODEL, GeminiLiveVoiceSession
 from .override_watch import OverrideWatcher
 from .watchdog import SystemWatchdog
 from .patterns import (
+    ACTIVE_CONTEXT_RE as _ACTIVE_CONTEXT_RE,
     APPROVAL_STT_PROMPT as _APPROVAL_STT_PROMPT,
     ATLAS_SELF_CHECK_RE as _ATLAS_SELF_CHECK_RE,
+    BATTERY_RE as _BATTERY_RE,
     CANCEL_TASK_RE as _CANCEL_TASK_RE,
     CLOSE_ATLAS_RE as _CLOSE_ATLAS_RE,
     CLOSE_WIN_RE as _CLOSE_WIN_RE,
@@ -76,6 +78,7 @@ from .patterns import (
     STT_VOCAB_PROMPT,
     SWITCH_RE as _SWITCH_RE,
     TAKE_SCREENSHOT_RE as _TAKE_SCREENSHOT_RE,
+    TIME_DATE_RE as _TIME_DATE_RE,
     TTS_CHANGE_VOICE_RE as _TTS_CHANGE_VOICE_RE,
     TTS_INFO_RE as _TTS_INFO_RE,
     TTS_SPEED_RE as _TTS_SPEED_RE,
@@ -86,6 +89,7 @@ from .patterns import (
     VOICE_SLEEP_RE as _VOICE_SLEEP_RE,
     VOICE_WAKE_RE as _VOICE_WAKE_RE,
     WAKE_STT_PROMPT as _WAKE_STT_PROMPT,
+    WINDOW_STATE_RE as _WINDOW_STATE_RE,
     YOUTUBE_SEARCH_RE as _YOUTUBE_SEARCH_RE,
     parse_voice_approval,
     repair_command_transcript,
@@ -1745,6 +1749,87 @@ class DesktopService:
             reply = "Hey! I'm ready — what would you like to do?"
             task.complete(reply)
             return reply, "local"
+
+        if _TIME_DATE_RE.match(text):
+            task.transition(TaskState.EXECUTING, "reading system clock")
+            task.add_action("sys_time", "Read current date/time")
+            task.start_action("sys_time")
+            now_str = time.strftime("%I:%M %p, %A %d %B %Y").lstrip("0")
+            task.mark_completed("sys_time")
+            reply = f"It's {now_str}."
+            task.complete(reply)
+            return reply, "local"
+
+        if _BATTERY_RE.match(text):
+            task.transition(TaskState.EXECUTING, "checking battery status")
+            task.add_action("sys_battery", "Read battery level")
+            task.start_action("sys_battery")
+            reply = "Battery status is only available on Windows laptops."
+            if sys.platform == "win32":
+                import ctypes
+
+                class _POWER_STATUS(ctypes.Structure):
+                    _fields_ = [
+                        ("ACLineStatus", ctypes.c_ubyte),
+                        ("BatteryFlag", ctypes.c_ubyte),
+                        ("BatteryLifePercent", ctypes.c_ubyte),
+                        ("SystemStatusFlag", ctypes.c_ubyte),
+                        ("BatteryLifeTime", ctypes.c_ulong),
+                        ("BatteryFullLifeTime", ctypes.c_ulong),
+                    ]
+
+                st = _POWER_STATUS()
+                if ctypes.WinDLL("kernel32", use_last_error=True).GetSystemPowerStatus(ctypes.byref(st)):
+                    pct = int(st.BatteryLifePercent)
+                    charging = int(st.ACLineStatus) == 1
+                    if pct <= 100:
+                        reply = f"Battery is at {pct}% ({'charging' if charging else 'on battery'})."
+                    else:
+                        reply = "Connected to AC power." if charging else "Running on battery."
+            task.mark_completed("sys_battery")
+            task.complete(reply)
+            return reply, "local"
+
+        if _ACTIVE_CONTEXT_RE.match(text):
+            task.transition(TaskState.EXECUTING, "reading active context")
+            task.add_action("ctx_read", "Check active app/window/tab")
+            task.start_action("ctx_read")
+            ctx = await asyncio.to_thread(self.context.snapshot)
+            if ctx.browser is not None:
+                reply = f"Active: {ctx.browser.browser} — tab '{ctx.browser.tab_title[:70]}'."
+            elif ctx.foreground_title:
+                reply = f"Active window: {ctx.foreground_title[:80]}."
+            else:
+                reply = "No active window detected."
+            task.mark_completed("ctx_read")
+            task.complete(reply)
+            return reply, "local"
+
+        if m := _WINDOW_STATE_RE.match(text):
+            verb = m.group(1).casefold()
+            if verb == "maximise":
+                verb = "maximize"
+            task.transition(TaskState.EXECUTING, f"{verb} window")
+            task.add_action("win_state", f"{verb.title()} foreground window")
+            task.start_action("win_state")
+            ok = False
+            if sys.platform == "win32":
+                import ctypes
+
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                fg = int(user32.GetForegroundWindow())
+                if fg:
+                    sw_cmd = {"minimize": 6, "maximize": 3, "restore": 9}[verb]
+                    user32.ShowWindow(fg, sw_cmd)
+                    ok = True
+            if ok:
+                task.mark_completed("win_state")
+                reply = f"{verb.title()}d the window."
+                task.complete(reply)
+                return reply, "local"
+            task.mark_failed("win_state", "no foreground window")
+            task.fail("No foreground window to change.")
+            return "Could not find an active window.", "error"
 
         if _OPEN_FULL_REPLY_RE.match(text):
             task.transition(TaskState.EXECUTING, "opening full view in Chrome")

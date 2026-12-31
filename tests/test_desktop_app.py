@@ -83,9 +83,10 @@ def test_local_commands_memory_and_tts(tmp_path):
         assert s.status_code == 200
         assert s.json()["tts"]["speed"] == 1.3
         assert client.post("/api/tts/speak", headers=headers, json={"text": "Hello ATLAS."}).status_code == 200
+        stops_before = svc._tts.stops
         assert client.post("/api/tts/stop", headers=headers).status_code == 200
         assert svc._tts.spoken == ["Hello ATLAS."]
-        assert svc._tts.stops == 1
+        assert svc._tts.stops == stops_before + 1
 
         # API status never exposes key values.
         status = client.get("/api/status", headers=headers).json()

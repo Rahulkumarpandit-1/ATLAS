@@ -187,3 +187,27 @@ def test_handle_live_direct_tool_enforces_control_and_safety(tmp_path):
         assert len(batch["completed"]) == 1
     finally:
         svc.close()
+
+
+def test_instant_local_system_commands_zero_llm(tmp_path):
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    try:
+        r_time = asyncio.run(svc.submit_command("what time is it"))
+        assert r_time["task"]["state"] == "COMPLETED"
+        assert "It's " in r_time["reply"]
+
+        r_batt = asyncio.run(svc.submit_command("battery status"))
+        assert r_batt["task"]["state"] == "COMPLETED"
+        assert ("battery" in r_batt["reply"].lower()) or ("power" in r_batt["reply"].lower())
+
+        r_ctx = asyncio.run(svc.submit_command("what app is open"))
+        assert r_ctx["task"]["state"] == "COMPLETED"
+        assert ("active" in r_ctx["reply"].lower()) or ("no active" in r_ctx["reply"].lower())
+    finally:
+        svc.close()

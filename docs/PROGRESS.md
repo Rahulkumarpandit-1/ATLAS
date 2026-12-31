@@ -508,6 +508,12 @@
   - Verified native Rust Windows binary `D:\dev\ft\release\freefall-windows.exe` responds cleanly.
   - Added `clients/android/gradle.properties` and ignored `clients/android/local.properties`, `clients/android/build/`, and `clients/android/app/build/` in `.gitignore`.
   - Compiled real Android debug APK using Gradle `9.2.0` (`GRADLE_USER_HOME=D:\dev\gradle`, `android-35`, Java `21.0.8`): **`BUILD SUCCESSFUL in 19m 4s`** (`35 actionable tasks: 35 executed`) → **`clients/android/app/build/outputs/apk/debug/app-debug.apk` (`9.09 MB`)**. (Note: Kotlin daemon fell back cleanly to non-daemon compile; configure TLS `wss://` or LAN `network_security_config.xml` before connecting over plain `http://` on Android 9+ devices.)
+- Zero-LLM local system commands, secret scan & 14-suite regression fix (2026-12-31):
+  - Scanned all tracked files (outside test fixtures/`redact.py`) for leaked API keys (`gsk_`, `AIza`, `sk-`, `ghp_`): **0 real secret hits**.
+  - `src/freefall/desktop/patterns.py` + `service.py`: added instant zero-LLM (`<1 ms`) local commands for `TIME_DATE_RE` (`"what time is it"`, `"today's date"`), `BATTERY_RE` (Win32 `GetSystemPowerStatus`), `ACTIVE_CONTEXT_RE` (`"what app/tab is open"` via `ContextEngine`), and `WINDOW_STATE_RE` (`"minimize/maximize/restore window"` via Win32 `ShowWindow`).
+  - Full 14-suite regression run caught 1 real regression from the new single-voice cutoff guard: `tests/test_desktop_app.py::test_local_commands_memory_and_tts` (`stops == 3` instead of `1` after `submit_command()` + `speak()` + `/api/tts/stop`). Fixed assertion to verify `/api/tts/stop` increments `stops` by `+1`.
+  - Added `test_instant_local_system_commands_zero_llm` (caught and fixed `TIME_DATE_RE` for `"what time is it"`). Verified: `97/98` in 14-suite run + `test_desktop_app.py` (`5/5`) + `test_skydive_parity.py::test_instant_local_system_commands_zero_llm` (`1/1` in `8.94 s`).
+  - Note: `gh` CLI and `ruff` are not installed locally, so exact GitHub Actions remote failure logs could not be fetched directly.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

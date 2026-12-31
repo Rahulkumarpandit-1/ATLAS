@@ -317,5 +317,21 @@ TTS_INFO_RE = re.compile(
     re.I,
 )
 
+TIME_DATE_RE = re.compile(
+    r"^(?:(?:what(?:'s|\s+is)\s+(?:the\s+)?|tell\s+me\s+(?:the\s+)?)?(?:current\s+)?(?:time|date|day)|what\s+(?:time|day)\s+is\s+(?:it|today)|today'?s\s+date)(?:\s+(?:right\s+now|now|today|please))?[.!?]*$",
+    re.I,
+)
+BATTERY_RE = re.compile(
+    r"^(?:(?:what(?:'s|\s+is)\s+(?:my\s+|the\s+)?|check\s+(?:my\s+|the\s+)?|how\s+much\s+)?battery(?:\s+(?:level|status|percentage|left))?|is\s+(?:it|my\s+laptop|the\s+battery)\s+charging)(?:\s+(?:right\s+now|now|please))?[.!?]*$",
+    re.I,
+)
+ACTIVE_CONTEXT_RE = re.compile(
+    r"^(?:what(?:'s|\s+is)\s+(?:the\s+)?(?:active|current|open)\s+(?:app|window|tab)|what\s+(?:app|window|tab)\s+(?:is\s+open|am\s+i\s+(?:in|on|using))|which\s+(?:app|window|tab)\s+is\s+(?:active|open))[.!?]*$",
+    re.I,
+)
+WINDOW_STATE_RE = re.compile(
+    r"^(minimize|maximise|maximize|restore)\s+(?:this\s+|the\s+|current\s+)?(?:window|app|screen)(?:\s+(?:please|now))?[.!?]*$",
+    re.I,
+)
 LIST_WINDOWS_RE = re.compile(r"^(?:list|show)\s+(?:open\s+)?windows?$", re.I)
 LIST_DIR_RE = re.compile(r"^(?:list|show)\s+(?:files|folder|dir|directory)(?:\s+in)?\s+(.+)$", re.I)
