@@ -15,12 +15,15 @@ API keys are read via Config.api_key() at call time and never logged.
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
 import json
 import re
 import subprocess
 import sys
 import threading
 import time
+import wave
 from collections.abc import AsyncIterator
 from typing import Protocol, runtime_checkable
 
@@ -369,7 +372,212 @@ class OpenAITTS:
                 break
 
 
-def make_tts(spec: str, config: Config, *, voice: str = "", speed: float = 1.0) -> TTS:
+class GeminiTTS:
+    """Natural neural TTS via Gemini 3.8 Interactions API (zero new deps).
+
+    Uses pooled httpx (`POST /v1beta/interactions`), parses the returned WAV
+    with stdlib `wave`, and plays via `sounddevice` with instant barge-in
+    stop(). Optionally falls back to local Windows TTS on 429/network errors.
+    """
+
+    DEFAULT_MODEL = "gemini-3.8-flash-lite-tts"
+    DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+    VOICES: tuple[dict[str, str], ...] = (
+        {"name": "aoede", "gender": "Female", "culture": "en-US"},
+        {"name": "kore", "gender": "Female", "culture": "en-US"},
+        {"name": "fola", "gender": "Female", "culture": "en-US"},
+        {"name": "zephyr", "gender": "Female", "culture": "en-US"},
+        {"name": "achernar", "gender": "Female", "culture": "en-US"},
+        {"name": "leda", "gender": "Female", "culture": "en-US"},
+        {"name": "achird", "gender": "Male", "culture": "en-US"},
+        {"name": "charon", "gender": "Male", "culture": "en-US"},
+        {"name": "puck", "gender": "Male", "culture": "en-US"},
+        {"name": "algenib", "gender": "Male", "culture": "en-US"},
+        {"name": "algieba", "gender": "Male", "culture": "en-US"},
+        {"name": "alnilam", "gender": "Male", "culture": "en-US"},
+    )
+
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str = DEFAULT_BASE_URL,
+        *,
+        voice: str = "aoede",
+        speed: float = 1.0,
+        fallback: TTS | None = None,
+    ) -> None:
+        self.model = model or self.DEFAULT_MODEL
+        self.name = f"gemini:{self.model}"
+        self._key = api_key
+        raw_base = (base_url or self.DEFAULT_BASE_URL).rstrip("/")
+        # Normalize OpenAI-compat URL if ever passed from Config.
+        if raw_base.endswith("/openai"):
+            raw_base = raw_base[:-7]
+        self.base_url = raw_base
+        self.voice = (voice or "aoede").strip().casefold()
+        self.speed = clamp_speed(speed)
+        self._fallback = fallback
+        self._stop_event = threading.Event()
+        self.last_ms: float = 0.0
+        self.last_backend: str = self.name
+
+    @property
+    def key_missing(self) -> bool:
+        return not self._key
+
+    def list_voices(self) -> list[str]:
+        return [v["name"] for v in self.VOICES]
+
+    def list_voice_profiles(self) -> list[dict[str, str]]:
+        return [dict(v) for v in self.VOICES]
+
+    def _effective_voice(self) -> str:
+        known = {v["name"] for v in self.VOICES}
+        v = (self.voice or "").strip().casefold()
+        if v in known:
+            return v
+        if any(w in v for w in ("david", "mark", "male", "man", "boy")):
+            return "achird"
+        return "aoede"
+
+    def _style_hint(self) -> str:
+        if self.speed >= 1.25:
+            return "clear, warm, natural, brisk pace"
+        if self.speed <= 0.85:
+            return "clear, warm, natural, calm slower pace"
+        return "clear, warm, natural assistant voice"
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if sys.platform == "win32":
+            try:
+                import winsound
+
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+        if self._fallback is not None:
+            try:
+                self._fallback.stop()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self.stop()
+        if isinstance(self._fallback, WindowsSystemSpeechTTS):
+            self._fallback.close()
+
+    async def synthesize_wav(self, text: str) -> bytes:
+        """Fetch WAV bytes from Gemini 3.8 TTS Interactions API."""
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return b""
+        if self.key_missing:
+            raise TTSError(f"no API key for TTS {self.name}")
+        payload = {
+            "model": self.model,
+            "input": [
+                {
+                    "type": "user_input",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": cleaned,
+                            "annotations": [{"type": "speech_metadata", "style": self._style_hint()}],
+                        }
+                    ],
+                }
+            ],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": self._effective_voice()}]},
+        }
+        c = client(self.base_url)
+        resp = await c.post(
+            f"{self.base_url}/interactions",
+            headers={"x-goog-api-key": str(self._key), "Content-Type": "application/json"},
+            json=payload,
+            timeout=httpx.Timeout(connect=8.0, read=25.0, write=10.0, pool=8.0),
+        )
+        if resp.status_code >= 400:
+            raise ProviderError(
+                f"TTS HTTP {resp.status_code} from {httpx.URL(self.base_url).host}: {_safe_error_text(resp.content, 200)}",
+                status=resp.status_code,
+            )
+        data = resp.json()
+        steps = data.get("steps") or []
+        audio_b64 = ""
+        for step in reversed(steps):
+            if step.get("type") != "model_output":
+                continue
+            for item in reversed(step.get("content") or []):
+                if item.get("type") == "audio" and item.get("data"):
+                    audio_b64 = str(item["data"])
+                    break
+            if audio_b64:
+                break
+        if not audio_b64:
+            raise TTSError("Gemini TTS response contained no audio data")
+        return base64.b64decode(audio_b64)
+
+    def _play_wav_sync(self, wav_bytes: bytes) -> None:
+        if not wav_bytes or self._stop_event.is_set():
+            return
+        try:
+            import sounddevice as sd
+
+            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                channels = wf.getnchannels()
+                sampwidth = wf.getsampwidth()
+                rate = wf.getframerate()
+                pcm = wf.readframes(wf.getnframes())
+            dtype = {1: "int8", 2: "int16", 4: "int32"}.get(sampwidth)
+            if not dtype or not pcm:
+                raise ValueError("unsupported WAV format")
+            chunk_bytes = max(channels * sampwidth, int(rate * 0.08) * channels * sampwidth)
+            with sd.RawOutputStream(samplerate=rate, channels=channels, dtype=dtype) as stream:
+                for off in range(0, len(pcm), chunk_bytes):
+                    if self._stop_event.is_set():
+                        break
+                    stream.write(pcm[off : off + chunk_bytes])
+            return
+        except Exception:
+            pass
+        if sys.platform == "win32" and not self._stop_event.is_set():
+            import winsound
+
+            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
+
+    async def speak(self, text: str) -> None:
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return
+        self._stop_event.clear()
+        t0 = time.perf_counter()
+        try:
+            wav_bytes = await self.synthesize_wav(cleaned)
+            self.last_ms = (time.perf_counter() - t0) * 1000
+            self.last_backend = self.name
+            if self._stop_event.is_set():
+                return
+            await asyncio.to_thread(self._play_wav_sync, wav_bytes)
+        except Exception:
+            if self._fallback is not None and not self._stop_event.is_set():
+                self.last_backend = self._fallback.name
+                self._fallback.speed = self.speed
+                await self._fallback.speak(cleaned)
+                return
+            raise
+
+
+def make_tts(
+    spec: str,
+    config: Config,
+    *,
+    voice: str = "",
+    speed: float = 1.0,
+    fallback: TTS | None = None,
+) -> TTS:
     """Build a TTS backend from a config spec string."""
     raw = (spec or "off").strip()
     if not raw or raw.lower() == "off":
@@ -379,6 +587,15 @@ def make_tts(spec: str, config: Config, *, voice: str = "", speed: float = 1.0) 
         return FakeTTS(name=raw, voice=voice, speed=speed)
     if vendor in ("windows", "sapi"):
         return WindowsSystemSpeechTTS(voice=voice, speed=speed)
+    if vendor == "gemini":
+        return GeminiTTS(
+            model or GeminiTTS.DEFAULT_MODEL,
+            config.api_key("gemini"),
+            config.base_url("gemini"),
+            voice=voice or "aoede",
+            speed=speed,
+            fallback=fallback,
+        )
     if vendor == "openai":
         return OpenAITTS(
             model or "gpt-4o-mini-tts",
@@ -387,4 +604,4 @@ def make_tts(spec: str, config: Config, *, voice: str = "", speed: float = 1.0) 
             voice=voice or "alloy",
             speed=speed,
         )
-    raise ValueError(f"unknown TTS backend {spec!r}: use off, windows, openai:<model>, or fake")
+    raise ValueError(f"unknown TTS backend {spec!r}: use off, windows, gemini:<model>, openai:<model>, or fake")

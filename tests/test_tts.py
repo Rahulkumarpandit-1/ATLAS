@@ -9,6 +9,7 @@ import pytest
 
 from freefall.audio.tts import (
     FakeTTS,
+    GeminiTTS,
     OffTTS,
     OpenAITTS,
     TTSError,
@@ -57,6 +58,12 @@ def test_make_tts_backends():
     oa = make_tts("openai:gpt-4o-mini-tts", cfg)
     assert isinstance(oa, OpenAITTS)
 
+    gem = make_tts("gemini:gemini-3.8-flash-lite-tts", cfg, voice="aoede")
+    assert isinstance(gem, GeminiTTS)
+    assert gem.voice == "aoede"
+    assert "aoede" in gem.list_voices()
+    assert any(p["gender"] == "Female" for p in gem.list_voice_profiles())
+
     with pytest.raises(ValueError, match="unknown TTS backend"):
         make_tts("bogus:model", cfg)
 
@@ -81,6 +88,26 @@ def test_openai_tts_missing_key_refuses_cleanly(monkeypatch):
 
     with pytest.raises(TTSError, match="no API key"):
         asyncio.run(run())
+
+
+def test_gemini_tts_missing_key_falls_back_cleanly(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    fb = FakeTTS(name="windows", voice="Microsoft Zira Desktop")
+    tts = GeminiTTS("gemini-3.8-flash-lite-tts", None, voice="aoede", fallback=fb)
+    assert tts.key_missing is True
+
+    # Without fallback, raises TTSError cleanly.
+    tts_no_fb = GeminiTTS("gemini-3.8-flash-lite-tts", None, voice="aoede")
+    with pytest.raises(TTSError, match="no API key"):
+        asyncio.run(tts_no_fb.speak("hello"))
+
+    # With fallback, seamlessly speaks via fallback backend.
+    asyncio.run(tts.speak("Hello ATLAS."))
+    assert fb.spoken == ["Hello ATLAS."]
+    assert tts.last_backend == "windows"
+    assert tts._effective_voice() == "aoede"
+    tts.voice = "Microsoft David Desktop"
+    assert tts._effective_voice() == "achird"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows System.Speech only")

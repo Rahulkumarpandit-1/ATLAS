@@ -89,6 +89,12 @@
       provSel.value = s.provider;
 
       $("ttsEnabled").checked = Boolean(s.tts.enabled);
+      if ($("ttsSpec") && s.tts.backend) {
+        $("ttsSpec").value = s.tts.backend;
+      }
+      if ($("ttsVoice") && s.tts.voice) {
+        $("ttsVoice").value = s.tts.voice;
+      }
       $("ttsSpeed").value = String(s.tts.speed);
       $("ttsSpeedVal").textContent = `${Number(s.tts.speed).toFixed(1)}×`;
       if (s.stt) {
@@ -505,9 +511,9 @@
   });
 
   // ---- Settings ----
-  async function loadVoices() {
+  async function loadVoices(force = false) {
     const sel = $("ttsVoice");
-    if (sel.options.length > 1) return;
+    if (!force && sel.options.length > 1) return;
     try {
       const { voices } = await api("/api/tts/voices");
       sel.innerHTML = `<option value="">System default</option>`;
@@ -570,14 +576,15 @@
     }
   });
   $("saveTtsBtn").addEventListener("click", async () => {
-    await api("/api/settings", {
-      method: "POST",
-      body: {
-        tts_enabled: $("ttsEnabled").checked,
-        tts_voice: $("ttsVoice").value,
-        tts_speed: Number($("ttsSpeed").value),
-      },
-    });
+    const body = {
+      tts_enabled: $("ttsEnabled").checked,
+      tts_voice: $("ttsVoice").value,
+      tts_speed: Number($("ttsSpeed").value),
+    };
+    const specEl = $("ttsSpec");
+    if (specEl) body.tts_spec = specEl.value;
+    await api("/api/settings", { method: "POST", body });
+    await loadVoices(true);
     loadStatus();
   });
   $("testTtsBtn").addEventListener("click", () => api("/api/tts/speak", { method: "POST", body: { text: "ATLAS voice check complete." } }));

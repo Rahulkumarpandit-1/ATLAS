@@ -28,7 +28,7 @@ from .. import credentials_win
 from ..audio.handsfree import HandsFreeVoiceLoop
 from ..audio.recorder import Recorder, SoundDeviceRecorder, list_input_devices
 from ..audio.stt import make_stt
-from ..audio.tts import TTS, WindowsSystemSpeechTTS, clamp_speed, make_tts
+from ..audio.tts import TTS, GeminiTTS, WindowsSystemSpeechTTS, clamp_speed, make_tts
 from ..audio.utterance import clean_transcript
 from ..audio.vad import rms_dbfs
 from ..config import Config, load_config
@@ -284,14 +284,26 @@ class DesktopService:
 
                 threading.Thread(target=_warm_local_stt, name="atlas-stt-warm", daemon=True).start()
 
-        self.tts_spec: str = tts_spec if tts_spec is not None else ("windows" if sys.platform == "win32" else "off")
+        saved_tts_spec = str(prefs.get("tts_spec", "") or "").strip()
+        if tts_spec is not None:
+            self.tts_spec = tts_spec
+        elif saved_tts_spec:
+            self.tts_spec = saved_tts_spec
+        elif self.cfg.api_key("gemini") or self._vault_has("GEMINI_API_KEY"):
+            self.tts_spec = f"gemini:{GeminiTTS.DEFAULT_MODEL}"
+        else:
+            self.tts_spec = "windows" if sys.platform == "win32" else "off"
         self.tts_enabled: bool = bool(prefs.get("tts_enabled", False))
-        self.tts_voice: str = str(prefs.get("tts_voice", "") or "")
+        saved_voice = str(prefs.get("tts_voice", "") or "")
+        if self.tts_spec.startswith("gemini:") and (not saved_voice or "microsoft " in saved_voice.casefold()):
+            self.tts_voice = "aoede"
+        else:
+            self.tts_voice = saved_voice
         try:
             self.tts_speed: float = clamp_speed(float(prefs.get("tts_speed", 1.0)))
         except (TypeError, ValueError):
             self.tts_speed = 1.0
-        self._tts: TTS = make_tts(self.tts_spec, self.cfg, voice=self.tts_voice, speed=self.tts_speed)
+        self._tts: TTS = self._build_tts(self.tts_spec, voice=self.tts_voice, speed=self.tts_speed)
         self._voice_profiles_cache: list[dict[str, str]] | None = None
 
         self._next_task_id = 1
@@ -315,6 +327,14 @@ class DesktopService:
             pass
         return {}
 
+    def _build_tts(self, spec: str, *, voice: str = "", speed: float = 1.0) -> TTS:
+        fallback: TTS | None = None
+        if spec.startswith("gemini:") and sys.platform == "win32":
+            fallback = WindowsSystemSpeechTTS(speed=speed)
+        if spec.startswith("gemini:"):
+            self.hydrate_vault_keys()
+        return make_tts(spec, self.cfg, voice=voice, speed=speed, fallback=fallback)
+
     def _save_prefs(self) -> None:
         if not self.use_vault:
             return
@@ -324,6 +344,7 @@ class DesktopService:
             self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "allow_desktop_control": self.allow_desktop_control,
+                "tts_spec": self.tts_spec,
                 "tts_enabled": self.tts_enabled,
                 "tts_voice": self.tts_voice,
                 "tts_speed": self.tts_speed,
@@ -979,16 +1000,21 @@ class DesktopService:
         if "tts_spec" in data:
             spec = str(data["tts_spec"]).strip() or "off"
             old = self._tts
-            self._tts = make_tts(spec, self.cfg, voice=self.tts_voice, speed=self.tts_speed)
+            if spec.startswith("gemini:") and "microsoft " in self.tts_voice.casefold():
+                self.tts_voice = "aoede"
+            elif spec in ("windows", "sapi") and self.tts_voice.casefold() in {v["name"] for v in GeminiTTS.VOICES}:
+                self.tts_voice = ""
+            self._tts = self._build_tts(spec, voice=self.tts_voice, speed=self.tts_speed)
             self.tts_spec = spec
             self._voice_profiles_cache = None
-            if isinstance(old, WindowsSystemSpeechTTS):
+            self._save_prefs()
+            if isinstance(old, (WindowsSystemSpeechTTS, GeminiTTS)):
                 old.close()
         return self.status()
 
     # ---- TTS ----
     def list_voices(self) -> list[str]:
-        if isinstance(self._tts, WindowsSystemSpeechTTS):
+        if isinstance(self._tts, (WindowsSystemSpeechTTS, GeminiTTS)):
             return self._tts.list_voices()
         if self._tts.voice:
             return [self._tts.voice]
@@ -997,7 +1023,7 @@ class DesktopService:
     def _get_voice_profiles(self) -> list[dict[str, str]]:
         if self._voice_profiles_cache is not None:
             return self._voice_profiles_cache
-        if isinstance(self._tts, WindowsSystemSpeechTTS):
+        if isinstance(self._tts, (WindowsSystemSpeechTTS, GeminiTTS)):
             profiles = self._tts.list_voice_profiles()
             self._voice_profiles_cache = profiles
             return profiles

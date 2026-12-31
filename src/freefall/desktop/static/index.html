@@ -176,6 +176,12 @@
           <div class="card">
             <h3>Voice Output (TTS)</h3>
             <label class="check"><input type="checkbox" id="ttsEnabled"> Speak replies aloud</label>
+            <label for="ttsSpec">Voice Engine</label>
+            <select id="ttsSpec">
+              <option value="gemini:gemini-3.8-flash-lite-tts">Gemini Neural (natural — recommended)</option>
+              <option value="windows">Windows Offline (SAPI)</option>
+              <option value="off">Off</option>
+            </select>
             <label for="ttsVoice">Voice</label>
             <select id="ttsVoice"></select>
             <label for="ttsSpeed">Speed: <span id="ttsSpeedVal">1.0×</span></label>
