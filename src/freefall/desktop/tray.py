@@ -132,6 +132,9 @@ class SystemTray:
             user32.TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, None)
             user32.DestroyMenu(menu)
 
+        user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        user32.DefWindowProcW.restype = ctypes.c_longlong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_long
+
         def wnd_proc(hwnd, msg, wparam, lparam):
             if msg == WM_TRAY:
                 if lparam == WM_LBUTTONDBLCLK:
