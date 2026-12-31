@@ -17,3 +17,6 @@ dist/
 *.sqlite
 .gradle/
 clients/android/.gradle/
+clients/android/local.properties
+clients/android/build/
+clients/android/app/build/

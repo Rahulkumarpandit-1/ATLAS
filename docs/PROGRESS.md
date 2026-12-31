@@ -503,6 +503,11 @@
   - `src/freefall/audio/handsfree.py`: tuned `EnergyVAD` (`margin_db=11.0`, `start_ms=130`, `noise_escape_ms=1600`, `max_utterance_s=25.0`).
   - `src/freefall/desktop/agent.py`: tightened Groq timeout (`connect=4s, read=8s`) and promoted `gemini-flash-lite-latest` (`3.31 s`) ahead of `gemini-3.1-flash-lite` (`4.66 s`) and `gemini-3-flash-preview` (`429`).
   - Verified 5 suites (`test_tts.py`, `test_desktop_voice.py`, `test_handsfree.py`, `test_computer_use.py`, `test_skydive_parity.py`): **45 passed, 1 warning in 23.73 s**.
+- GitHub push, native binary check & Android APK build (2026-12-31):
+  - Pushed all 7 local commits (`c279a8b..c29c8d4`) to `origin/main` (`https://github.com/Rahulkumarpandit-1/ATLAS.git`).
+  - Verified native Rust Windows binary `D:\dev\ft\release\freefall-windows.exe` responds cleanly.
+  - Added `clients/android/gradle.properties` and ignored `clients/android/local.properties`, `clients/android/build/`, and `clients/android/app/build/` in `.gitignore`.
+  - Compiled real Android debug APK using Gradle `9.2.0` (`GRADLE_USER_HOME=D:\dev\gradle`, `android-35`, Java `21.0.8`): **`BUILD SUCCESSFUL in 19m 4s`** (`35 actionable tasks: 35 executed`) → **`clients/android/app/build/outputs/apk/debug/app-debug.apk` (`9.09 MB`)**. (Note: Kotlin daemon fell back cleanly to non-daemon compile; configure TLS `wss://` or LAN `network_security_config.xml` before connecting over plain `http://` on Android 9+ devices.)
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.
