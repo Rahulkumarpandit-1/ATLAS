@@ -498,7 +498,7 @@ class AgentCore:
                             "max_tokens": 512,
                             "temperature": 0.1,
                         },
-                        timeout=httpx.Timeout(connect=5.0, read=12.0, write=8.0, pool=5.0),
+                        timeout=httpx.Timeout(connect=4.0, read=8.0, write=6.0, pool=4.0),
                     )
                 except httpx.HTTPError as exc:
                     self._set_model_cooldown(model, 45.0)
@@ -519,8 +519,8 @@ class AgentCore:
             gc = client(GEMINI_OPENAI_URL)
             gem_messages = _sanitize_messages_for_gemini(messages)
             now = time.monotonic()
-            # Live profiled 2026-12-30: gemini-3-flash-preview 2.98s vs gemini-3.1-flash-lite 8.49s ReadTimeout.
-            gem_models = ["gemini-3-flash-preview", self.vision_model, "gemini-flash-lite-latest"]
+            # Live profiled 2026-12-31: gemini-flash-lite-latest 3.31s vs 3.1-flash-lite 4.66s (3-flash-preview 429).
+            gem_models = ["gemini-flash-lite-latest", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
             seen_g: list[str] = []
             for gm in gem_models:
                 if gm not in seen_g and not self._is_model_cooling(f"gemini:{gm}", now):

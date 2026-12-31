@@ -201,12 +201,12 @@ class HandsFreeVoiceLoop:
             )
         return EnergyVAD(
             rate=self._rate,
-            margin_db=12.0,
+            margin_db=11.0,
             min_db=MIN_SPEECH_DB,
-            start_ms=150,
+            start_ms=130,
             hangover_ms=self._hangover_ms,
-            noise_escape_ms=1200,
-            max_utterance_s=20.0,
+            noise_escape_ms=1600,
+            max_utterance_s=25.0,
         )
 
     async def _run_turn(

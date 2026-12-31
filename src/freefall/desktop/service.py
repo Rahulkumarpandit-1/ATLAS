@@ -282,27 +282,22 @@ class DesktopService:
 
             threading.Thread(target=uia_fast.warm_uia_worker, name="atlas-uia-warm", daemon=True).start()
             threading.Thread(target=computer_use.warm_screen_capture, name="atlas-mss-warm", daemon=True).start()
-            # Pre-warm TLS/HTTP2 keep-alive pools to Groq & Gemini so the first real call skips ~300-600 ms handshake.
+            # Pre-warm DNS/TLS cleanly using a short-lived sync client (never share AsyncClient across loops).
             if self.stt_spec != "off" and not self.stt_spec.startswith("fake:"):
-                def _warm_http_pools() -> None:
+                def _warm_dns_tls() -> None:
                     try:
                         import httpx
-                        from ..providers._http import client as _http_client
 
-                        for url in ("https://api.groq.com", "https://generativelanguage.googleapis.com"):
-                            try:
-                                import asyncio as _aio
-
-                                async def _ping(u: str) -> None:
-                                    await _http_client(u).head(u, timeout=httpx.Timeout(3.0))
-
-                                _aio.run(_ping(url))
-                            except Exception:
-                                pass
+                        with httpx.Client(timeout=httpx.Timeout(3.0)) as c:
+                            for url in ("https://api.groq.com", "https://generativelanguage.googleapis.com"):
+                                try:
+                                    c.head(url)
+                                except Exception:
+                                    pass
                     except Exception:
                         pass
 
-                threading.Thread(target=_warm_http_pools, name="atlas-http-warm", daemon=True).start()
+                threading.Thread(target=_warm_dns_tls, name="atlas-http-warm", daemon=True).start()
             # Pre-warm downloaded offline STT (e.g. whisper:small) in background so 429 fallbacks
             # skip the 24s cold ONNX load. Never runs for test fake/off services.
             if self.stt_spec != "off" and not self.stt_spec.startswith("fake:"):
@@ -323,14 +318,16 @@ class DesktopService:
             self.tts_spec = tts_spec
         elif saved_tts_spec:
             self.tts_spec = saved_tts_spec
-        elif self.cfg.api_key("gemini") or self._vault_has("GEMINI_API_KEY"):
-            self.tts_spec = f"gemini:{GeminiTTS.DEFAULT_MODEL}"
         else:
+            # Instant local Windows TTS (~8.5 ms warm) by default so speech NEVER lags
+            # 3.5-7.4 s behind result text; Gemini Neural remains selectable in Settings.
             self.tts_spec = "windows" if sys.platform == "win32" else "off"
         self.tts_enabled: bool = bool(prefs.get("tts_enabled", False))
         saved_voice = str(prefs.get("tts_voice", "") or "")
         if self.tts_spec.startswith("gemini:") and (not saved_voice or "microsoft " in saved_voice.casefold()):
             self.tts_voice = "aoede"
+        elif self.tts_spec in ("windows", "sapi") and saved_voice.casefold() in {v["name"] for v in GeminiTTS.VOICES}:
+            self.tts_voice = "Microsoft Zira Desktop"
         else:
             self.tts_voice = saved_voice
         try:
@@ -338,6 +335,22 @@ class DesktopService:
         except (TypeError, ValueError):
             self.tts_speed = 1.0
         self._tts: TTS = self._build_tts(self.tts_spec, voice=self.tts_voice, speed=self.tts_speed)
+        # Pre-warm Windows System.Speech worker in background so first reply speaks in ~8.5 ms (not 5.2 s cold).
+        if (
+            sys.platform == "win32"
+            and self.stt_spec != "off"
+            and not self.stt_spec.startswith("fake:")
+            and isinstance(self._tts, WindowsSystemSpeechTTS)
+        ):
+            import threading
+
+            def _warm_tts() -> None:
+                try:
+                    self._tts._send({"op": "stop"})  # type: ignore[union-attr]
+                except Exception:
+                    pass
+
+            threading.Thread(target=_warm_tts, name="atlas-tts-warm", daemon=True).start()
         self._voice_profiles_cache: list[dict[str, str]] | None = None
 
         self._next_task_id = 1
@@ -723,7 +736,7 @@ class DesktopService:
             on_approval_utterance=self._handle_voice_approval,
             is_paused=lambda: self.voice_paused,
             device=self.mic_device,
-            hangover_ms=480,
+            hangover_ms=820,
         )
         hf.start(loop)
         self._handsfree = hf
