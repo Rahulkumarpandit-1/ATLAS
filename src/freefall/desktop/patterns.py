@@ -38,10 +38,60 @@ WAKE_STT_PROMPT = "ATLAS, Hey ATLAS, Start, Start listening, Wake up, Close ATLA
 APPROVAL_STT_PROMPT = "Approve, Approved, Yes, Yes close it, Do it, Go ahead, Go for it, Deny, No, Cancel, Don't do it, Wait, Stop."
 INTERRUPT_STT_PROMPT = "ATLAS, Hey ATLAS, Atlast, Cancel, Stop, Wait."
 STT_VOCAB_PROMPT = (
-    "ATLAS, Antigravity, Google Chrome, Firefox, Chrome tab, YouTube, WhatsApp, VS Code, Notepad, "
-    "Play the song, Play the next song, Pause the song, Resume the song, Switch to Firefox, Switch to Chrome, "
-    "approve, deny, cancel, stop, start, open, close, mute, click, type, scroll."
+    "Open Chrome, Switch to Chrome, Close Chrome, Open YouTube, Open WhatsApp, Open Antigravity, "
+    "Open VS Code, Open Notepad, Open Discord, Switch to Firefox, Chrome tab, New tab, Close tab, "
+    "Play the song, Pause the song, Next song, Resume, Mute, Unmute, Volume up, Volume down, "
+    "Approve, Yes, Close it, Do it, Deny, No, Cancel, Stop, Start, ATLAS, Take screenshot, Scroll down."
 )
+
+# ---- Lightweight phonetic / fuzzy repair for common Whisper command mishearings ----
+
+_VERB_REPAIRS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^(?:twist|which|swift|sweep|wish|fish|fetch|twitch)\s+to\b", re.I), "switch to"),
+    (re.compile(r"^(?:oven|opin|opn|upon|up\s+on|hope\s+in|open\s+up)\s+", re.I), "open "),
+    (re.compile(r"^(?:clothes|clothe|claws|clown|glows)\s+", re.I), "close "),
+    (re.compile(r"^(?:go\s+tube|play\s+to)\s+", re.I), "play "),
+)
+_TARGET_REPAIRS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b(?:crone|crown|comb|crome|krome|grow\s+me|home\s+tab)\s+tab\b", re.I), "chrome tab"),
+    (re.compile(r"\b(?:crone|crown|comb|crome|krome|chorme|chrom|groom|room|from)\b", re.I), "chrome"),
+    (re.compile(r"\b(?:anti[\s\-]?gravity|auntie\s+gravity|and\s+the\s+gravity)\b", re.I), "antigravity"),
+    (re.compile(r"\b(?:what['’]?s\s+up|whats\s+up|what\s+app|watsapp|watts\s+app)\b", re.I), "whatsapp"),
+    (re.compile(r"\byou\s+tube\b", re.I), "youtube"),
+    (re.compile(r"\b(?:v\s*s\s*code|vs\s*cold|we\s+s\s+code)\b", re.I), "vs code"),
+    (re.compile(r"\bfire\s+box\b", re.I), "firefox"),
+    (re.compile(r"\bnote\s+bad\b", re.I), "notepad"),
+    (re.compile(r"\b(?:atlast|at\s+last|adlas|atlis)\b", re.I), "atlas"),
+)
+_CMD_PREFIX_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|please|can\s+you|could\s+you|atlas)[,\s]+)*"
+    r"(?:open|switch\s+to|focus|go\s+to|close|launch|start|minimize|maximize|show|restart)\b",
+    re.I,
+)
+
+
+def repair_command_transcript(text: str) -> str:
+    """Repair common Whisper phonetic mishearings strictly in command phrases.
+
+    Examples:
+      "open crone" -> "open chrome"
+      "twist to comb" -> "switch to chrome"
+      "open what's up" -> "open whatsapp"
+      "anti-gravity" -> "antigravity"
+    Never rewrites general prose or search queries without a command verb.
+    """
+    raw = " ".join((text or "").strip().split())
+    if not raw or len(raw.split()) > 10:
+        return raw
+    s = raw
+    for pat, repl in _VERB_REPAIRS:
+        if pat.search(s):
+            s = pat.sub(repl, s, count=1)
+            break
+    if _CMD_PREFIX_RE.match(s):
+        for pat, repl in _TARGET_REPAIRS:
+            s = pat.sub(repl, s)
+    return " ".join(s.split())
 
 VOICE_APPROVE_PHRASES = frozenset(
     {

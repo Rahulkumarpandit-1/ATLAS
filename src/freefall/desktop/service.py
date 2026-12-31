@@ -88,6 +88,7 @@ from .patterns import (
     WAKE_STT_PROMPT as _WAKE_STT_PROMPT,
     YOUTUBE_SEARCH_RE as _YOUTUBE_SEARCH_RE,
     parse_voice_approval,
+    repair_command_transcript,
 )
 
 # Env vars managed in the Settings panel (names only; values never sent to UI).
@@ -263,7 +264,7 @@ class DesktopService:
             groq_model=DEFAULT_GROQ_MODEL,
             request_approval=self._wait_for_approval,
             on_control_required=self._notify_control_required,
-            on_progress=lambda msg: self._emit_overlay("thinking", msg, force=True),
+            on_progress=None,  # Keep pill clean & fast — no step-by-step spam.
             on_voice_settings=self.apply_voice_settings,
             context_engine=self.context,
             cooldown_store=self._cooldowns,
@@ -377,7 +378,8 @@ class DesktopService:
 
     def _pick_default_stt(self) -> str:
         if os.environ.get("GROQ_API_KEY") or self._vault_has("GROQ_API_KEY"):
-            return "groq:whisper-large-v3-turbo"
+            # Full whisper-large-v3 is more accurate and had live 504 ms latency vs turbo 429.
+            return "groq:whisper-large-v3"
         if os.environ.get("OPENAI_API_KEY") or self._vault_has("OPENAI_API_KEY"):
             return "openai:gpt-4o-mini-transcribe"
         if os.environ.get("GEMINI_API_KEY") or self._vault_has("GEMINI_API_KEY"):
@@ -397,12 +399,12 @@ class DesktopService:
             return [self.stt_spec]
         ordered: list[str] = [self.stt_spec]
         if os.environ.get("GROQ_API_KEY") or self._vault_has("GROQ_API_KEY"):
-            for m in ("groq:whisper-large-v3-turbo", "groq:whisper-large-v3"):
+            # Full whisper-large-v3 first (best accuracy + measured 504 ms), then turbo.
+            for m in ("groq:whisper-large-v3", "groq:whisper-large-v3-turbo"):
                 if m not in ordered:
                     ordered.append(m)
         if os.environ.get("GEMINI_API_KEY") or self._vault_has("GEMINI_API_KEY"):
-            # Put gemini-3-flash-preview ahead of gemini-flash-lite-latest (measured 2.16s vs >8s timeout).
-            for gm in ("gemini:gemini-3-flash-preview", "gemini:gemini-3.1-flash-lite", "gemini:gemini-flash-lite-latest"):
+            for gm in ("gemini:gemini-3.1-flash-lite", "gemini:gemini-3-flash-preview", "gemini:gemini-flash-lite-latest"):
                 if gm not in ordered:
                     ordered.append(gm)
         if os.environ.get("OPENAI_API_KEY") or self._vault_has("OPENAI_API_KEY"):
@@ -451,24 +453,30 @@ class DesktopService:
     ) -> tuple[str, str, float]:
         self.hydrate_vault_keys()
         self.cfg.stt_language = "" if self.stt_language == "auto" else self.stt_language
+        from ..audio.stt import normalize_pcm_gain
+
+        # Boost quiet laptop array mics safely so short commands like "open chrome" transcribe accurately.
+        if not self.stt_spec.startswith("fake:"):
+            pcm = normalize_pcm_gain(pcm)
         last_exc: Exception | None = None
         for spec in self._stt_candidates(cloud_only=cloud_only, allow_warm_local=allow_warm_local):
             is_local = spec.startswith(("whisper:", "parakeet:", "canary:"))
             if prompt is None and not self.voice_paused:
                 self._emit_overlay(
                     "thinking",
-                    "Transcribing (offline)…" if is_local else "Transcribing…",
+                    "Working (offline)…" if is_local else "Working…",
                     force=True,
                 )
             stt = make_stt(spec, self.cfg)
             if hasattr(stt, "prompt") and getattr(stt, "vendor", "") in ("groq", "openai"):
                 stt.prompt = prompt if prompt is not None else STT_VOCAB_PROMPT
             t0 = time.perf_counter()
+            effective_timeout = per_provider_timeout_s if per_provider_timeout_s is not None else (6.0 if not is_local else None)
             try:
                 coro = stt.transcribe(pcm, rate)
                 raw_text = (
-                    await asyncio.wait_for(coro, timeout=per_provider_timeout_s)
-                    if per_provider_timeout_s is not None
+                    await asyncio.wait_for(coro, timeout=effective_timeout)
+                    if effective_timeout is not None
                     else await coro
                 )
                 ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -508,8 +516,13 @@ class DesktopService:
             return {"transcript": "", "stt": self.stt_spec, "stt_ms": 0.0, "skipped": "silence", "rms_db": round(level_db, 1)}
         prompt = _WAKE_STT_PROMPT if self.voice_paused else None
         raw_text, used_spec, stt_ms = await self._transcribe_with_fallback(pcm, rate, prompt=prompt)
-        transcript = clean_transcript(raw_text)
+        transcript = repair_command_transcript(clean_transcript(raw_text))
         out: dict[str, Any] = {"transcript": transcript, "stt": used_spec, "stt_ms": stt_ms}
+        if not transcript:
+            if not self.voice_paused:
+                self._emit_overlay("listening", "Didn't catch that — say again?", force=True)
+            out["skipped"] = "unclear"
+            return out
         if submit and transcript:
             # Strip leading "ATLAS, ..." wake prefix so "ATLAS, open Chrome" executes immediately
             # instead of treating "ATLAS" as a standalone wake turn.
@@ -543,7 +556,7 @@ class DesktopService:
                 out["skipped"] = "paused"
                 return out
             short_cmd = transcript if len(transcript) <= 52 else transcript[:51].rstrip() + "…"
-            self._emit_overlay("thinking", f"“{short_cmd}” — thinking…", force=True)
+            self._emit_overlay("thinking", f"“{short_cmd}”", force=True)
             out["command"] = await self.submit_command(transcript)
         return out
 
@@ -689,7 +702,7 @@ class DesktopService:
             on_approval_utterance=self._handle_voice_approval,
             is_paused=lambda: self.voice_paused,
             device=self.mic_device,
-            hangover_ms=520,
+            hangover_ms=480,
         )
         hf.start(loop)
         self._handsfree = hf
@@ -2137,13 +2150,11 @@ class DesktopService:
                 if match is not None:
                     target_hwnd = match.hwnd
                     if match.hwnd != ctx.foreground_hwnd:
-                        self._emit_overlay("thinking", f"Switching to {match.title[:35]}…", force=True)
                         await asyncio.to_thread(windows_ops.switch_window, hwnd=match.hwnd)
                         await asyncio.sleep(0.18)
                         self.context.invalidate()
                 break
 
-        self._emit_overlay("thinking", "Inspecting screen & controls…", force=True)
         # Run screenshot capture + bounded 1.0 s UIA lookup IN PARALLEL to cut ~200-1000 ms!
         pregrab, _ = await asyncio.gather(
             computer_use.pregrab_safe_screen(),

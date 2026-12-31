@@ -31,16 +31,36 @@ def heard_speech(pcm: bytes, rate: int) -> bool:
     return any(rms_dbfs(pcm[i : i + step]) > SILENCE_DBFS for i in range(0, len(pcm), step))
 
 
-# [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
+# SRT/VTT timestamp lines, [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
+_SRT_TS = re.compile(r"\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}|\b\d{1,2}:\d{2}:\d{2}[.,]\d{1,3}\b")
 _TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+_WHISPER_NOISE_PHRASES = frozenset(
+    {
+        "thank you",
+        "thank you for watching",
+        "thanks for watching",
+        "please subscribe",
+        "subscribe",
+        "bye",
+        "you",
+        "subtitles by",
+        "amara org",
+    }
+)
 
 
 def clean_transcript(text: str) -> str:
-    """The spoken words only; "" when the transcript holds nothing but noise tags."""
-    words = _TAGS.sub(" ", text or "")
+    """The spoken words only; "" when the transcript holds nothing but noise/timestamps."""
+    words = _SRT_TS.sub(" ", text or "")
+    words = _TAGS.sub(" ", words)
     if not any(unicodedata.category(ch)[0] in "LN" for ch in words):
         return ""
-    return " ".join(words.split())
+    cleaned = " ".join(words.split())
+    norm = re.sub(r"[^a-z0-9\s]+", " ", cleaned.casefold())
+    norm = " ".join(norm.split())
+    if norm in _WHISPER_NOISE_PHRASES:
+        return ""
+    return cleaned
 
 
 def _norm(text: str) -> str:

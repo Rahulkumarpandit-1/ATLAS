@@ -164,7 +164,7 @@ class OpenAITranscription:
             headers={"authorization": f"Bearer {self._key}"} if self._key else {},
             data=data,
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
-            timeout=httpx.Timeout(30.0),
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=6.0, pool=5.0),
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
@@ -172,8 +172,30 @@ class OpenAITranscription:
         return (resp.json().get("text") or "").strip()
 
 
+def normalize_pcm_gain(pcm: bytes, *, target_peak: int = 22000, max_gain: float = 5.0) -> bytes:
+    """Boost quiet microphone recordings safely without clipping to boost STT accuracy."""
+    if len(pcm) < 4:
+        return pcm
+    import array
+
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) // 2 * 2])
+    peak = max((abs(s) for s in samples), default=0)
+    if peak < 200 or peak >= target_peak:
+        return pcm
+    gain = min(max_gain, target_peak / float(peak))
+    if gain < 1.25:
+        return pcm
+    boosted = array.array("h", (max(-32768, min(32767, int(s * gain))) for s in samples))
+    return boosted.tobytes()
+
+
 class GeminiTranscription:
-    _PROMPT = "Transcribe this audio verbatim. Return only the spoken words, or an empty string if there is no speech."
+    _PROMPT = (
+        "Transcribe this audio verbatim. Return ONLY the spoken words as plain text. "
+        "Do NOT include timestamps, SRT formatting, speaker labels, or explanations. "
+        "Return an empty string if there is no clear speech."
+    )
 
     def __init__(self, model: str, api_key: str | None, base_url: str, language: str = ""):
         self.model = (model or "gemini-3.5-flash-lite").removeprefix("models/")
@@ -214,7 +236,7 @@ class GeminiTranscription:
             f"{self.base_url}/models/{self.model}:generateContent",
             headers={"x-goog-api-key": self._key, "content-type": "application/json"},
             json=payload,
-            timeout=httpx.Timeout(30.0),
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=6.0, pool=5.0),
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:
@@ -384,7 +406,7 @@ class DeepSeekTranscription:
             f"{self.base_url}/v1/tools/asr",
             headers={"authorization": f"Bearer {self._key}"},
             files={"file": ("audio.wav", pcm_to_wav(pcm, rate), "audio/wav")},
-            timeout=httpx.Timeout(30.0),
+            timeout=httpx.Timeout(connect=5.0, read=10.0, write=6.0, pool=5.0),
         )
         self.last_ms = (time.perf_counter() - t0) * 1000
         if resp.status_code >= 400:

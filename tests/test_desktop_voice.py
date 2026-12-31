@@ -332,8 +332,9 @@ def test_transcribe_emits_offline_status_and_live_transcript_preview(tmp_path, m
         res = asyncio.run(svc.transcribe_pcm(b"\x00\x10" * 16000, 16000, submit=True))
         assert res["transcript"] == "list windows"
         texts = [t for _s, t in events]
-        assert any("Transcribing (offline)" in t for t in texts)
-        assert any("list windows" in t and "thinking" in t for t in texts)
+        assert any("Working (offline)" in t for t in texts)
+        assert any("list windows" in t for t in texts)
+        assert not any("Step " in t for t in texts)
     finally:
         svc.close()
 
@@ -535,3 +536,33 @@ def test_speech_stops_on_next_command_handsfree_stop_and_close(tmp_path):
         assert len(svc._tts.spoken) == spoken_before
     finally:
         svc.close()
+
+
+def test_phonetic_command_repair_srt_stripping_and_gain_boost():
+    import array
+    from freefall.audio.stt import normalize_pcm_gain
+    from freefall.audio.utterance import clean_transcript
+    from freefall.desktop.patterns import repair_command_transcript
+
+    # Common real-world Whisper mishearings repaired strictly in command phrases:
+    assert repair_command_transcript("open crone") == "open chrome"
+    assert repair_command_transcript("Open comb") == "Open chrome"
+    assert repair_command_transcript("twist to comb") == "switch to chrome"
+    assert repair_command_transcript("which to firefox") == "switch to firefox"
+    assert repair_command_transcript("open what's up") == "open whatsapp"
+    assert repair_command_transcript("switch to anti-gravity") == "switch to antigravity"
+    assert repair_command_transcript("open you tube") == "open youtube"
+    # General non-command sentences are left untouched:
+    assert repair_command_transcript("what is the weather in sikkim tomorrow") == "what is the weather in sikkim tomorrow"
+
+    # SRT timestamps and pure silence hallucinations dropped cleanly:
+    assert clean_transcript("00:00:00.000 --> 00:00:01.000\nOpen Chrome") == "Open Chrome"
+    assert clean_transcript("00:00:00.000 --> 00:00:01.000\nThank you.") == ""
+    assert clean_transcript("you") == ""
+
+    # Quiet mic audio is boosted without clipping:
+    quiet = array.array("h", [0, 1200, -1200, 800] * 100).tobytes()
+    boosted = array.array("h")
+    boosted.frombytes(normalize_pcm_gain(quiet))
+    assert max(abs(x) for x in boosted) > 5000
+    assert max(abs(x) for x in boosted) <= 32767

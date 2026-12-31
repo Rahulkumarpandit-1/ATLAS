@@ -482,7 +482,6 @@ class GeminiLiveVoiceSession:
             name = str(fc.get("name") or "")
             args = fc.get("args") or {}
             if name in _DIRECT_TOOL_NAMES and self._direct_tool is not None:
-                self._emit("thinking", f"Fast action: {name}")
                 try:
                     out_payload = await self._direct_tool(name, dict(args))
                     self.direct_actions += 1
@@ -490,7 +489,6 @@ class GeminiLiveVoiceSession:
                     out_payload = {"ok": False, "error": redact(str(exc))}
             elif name == "execute_desktop_command":
                 cmd = str(args.get("command") or "").strip()
-                self._emit("thinking", f"Running: {cmd[:60]}")
                 try:
                     res = await self._execute_command(cmd)
                     reply = str(res.get("reply") or "Done.")
