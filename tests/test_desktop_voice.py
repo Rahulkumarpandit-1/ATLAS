@@ -443,3 +443,50 @@ def test_agent_set_atlas_settings_tool_calls_service(tmp_path, monkeypatch):
         assert svc.tts_speed == 0.9
     finally:
         svc.close()
+
+
+def test_single_voice_guard_cancels_previous_and_skips_during_live_voice(tmp_path):
+    import asyncio
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    svc.tts_enabled = True
+    try:
+        # While Gemini 4 Live is active, _finish_reply MUST NOT fire a second TTS voice!
+        class _ActiveLive:
+            active = True
+
+        svc._live_voice = _ActiveLive()
+        asyncio.run(svc.submit_command("hi"))
+        assert svc._tts.spoken == []
+
+        # When Live Voice stops, normal TTS speaks again and cancels any prior in-flight task.
+        svc._live_voice = None
+        started = asyncio.Event()
+        spoken: list[str] = []
+
+        async def slow_speak(text: str) -> None:
+            if text == "first":
+                started.set()
+                await asyncio.sleep(5.0)
+            spoken.append(text)
+
+        svc._tts.speak = slow_speak  # type: ignore[method-assign]
+
+        async def scenario():
+            t1 = asyncio.create_task(svc._safe_speak("first"))
+            svc._speak_task = t1
+            await started.wait()
+            svc.stop_speaking()
+            await t1
+            await svc._safe_speak("second")
+
+        asyncio.run(scenario())
+        assert spoken == ["second"]
+    finally:
+        svc.close()

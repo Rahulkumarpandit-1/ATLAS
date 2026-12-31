@@ -110,6 +110,41 @@ def test_gemini_tts_missing_key_falls_back_cleanly(monkeypatch):
     assert tts._effective_voice() == "achird"
 
 
+def test_gemini_tts_supersedes_inflight_utterance_no_overlap(monkeypatch):
+    played: list[str] = []
+    started_first = asyncio.Event()
+    release_first = asyncio.Event()
+
+    fb = FakeTTS(name="windows")
+    tts = GeminiTTS("gemini-3.8-flash-lite-tts", "dummy-key", voice="aoede", fallback=fb)
+
+    async def fake_synth(text: str) -> bytes:
+        if text == "first":
+            started_first.set()
+            await release_first.wait()
+            return b"WAV1"
+        return b"WAV2"
+
+    def fake_play(wav_bytes: bytes, gen: int | None = None) -> None:
+        if gen is None or tts._is_current(gen):
+            played.append(wav_bytes.decode())
+
+    monkeypatch.setattr(tts, "synthesize_wav", fake_synth)
+    monkeypatch.setattr(tts, "_play_wav_sync", fake_play)
+
+    async def scenario():
+        t1 = asyncio.create_task(tts.speak("first"))
+        await started_first.wait()
+        await tts.speak("second")
+        release_first.set()
+        await t1
+
+    asyncio.run(scenario())
+    # Stale "first" synthesis MUST be dropped; only "second" plays!
+    assert played == ["WAV2"]
+    assert fb.spoken == []
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows System.Speech only")
 def test_windows_tts_lists_voices_and_closes():
     tts = WindowsSystemSpeechTTS()

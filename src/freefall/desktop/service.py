@@ -311,6 +311,7 @@ class DesktopService:
         self._task_order: deque[int] = deque(maxlen=50)
         self._active_task_id: int | None = None
         self._active_job: asyncio.Task[None] | None = None
+        self._speak_task: asyncio.Task[None] | None = None
         self._messages: deque[ChatMessage] = deque(maxlen=200)
         self._last_error: str = ""
 
@@ -1087,8 +1088,9 @@ class DesktopService:
         if changed:
             self._save_prefs()
         speak_now = str(args.get("speak_now") or "").strip()
-        if speak_now and self.tts_enabled:
-            await self._safe_speak(speak_now)
+        if speak_now and self.tts_enabled and not self.live_voice_active:
+            # Let _finish_reply speak the final line instead of overlapping here.
+            self.stop_speaking()
         return {
             "ok": True,
             "tts_enabled": self.tts_enabled,
@@ -1099,11 +1101,15 @@ class DesktopService:
 
     async def speak(self, text: str) -> None:
         cleaned = (text or "").strip()
-        if not cleaned:
+        if not cleaned or self.live_voice_active:
             return
+        self._tts.stop()
         await self._tts.speak(cleaned)
 
     def stop_speaking(self) -> None:
+        task, self._speak_task = self._speak_task, None
+        if task is not None and not task.done():
+            task.cancel()
         self._tts.stop()
 
     # ---- Messages & Tasks ----
@@ -1289,19 +1295,27 @@ class DesktopService:
             self.memory.add_short_term("assistant", reply)
         except MemoryError:
             pass
-        if self.tts_enabled and reply:
-            # Schedule speech without blocking the HTTP response.
+        if self.tts_enabled and reply and not self.live_voice_active:
+            # Cancel any previous in-flight speech before starting the new reply
+            # so two voices never talk over each other.
+            self.stop_speaking()
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(self._safe_speak(reply))
+                self._speak_task = loop.create_task(self._safe_speak(reply))
             except RuntimeError:
                 pass
 
     async def _safe_speak(self, text: str) -> None:
+        my_task = asyncio.current_task()
         try:
             await self.speak(text)
+        except asyncio.CancelledError:
+            pass
         except Exception as exc:
             self._last_error = f"TTS error: {exc}"
+        finally:
+            if self._speak_task is my_task:
+                self._speak_task = None
 
     async def _execute_resolved_intent(self, resolved: Any, ctx: Any, task: TaskExecution) -> tuple[str, str] | None:
         intent = resolved.intent

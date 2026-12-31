@@ -419,6 +419,9 @@ class GeminiTTS:
         self.speed = clamp_speed(speed)
         self._fallback = fallback
         self._stop_event = threading.Event()
+        self._gen_lock = threading.Lock()
+        self._play_gen: int = 0
+        self._play_lock = threading.Lock()
         self.last_ms: float = 0.0
         self.last_backend: str = self.name
 
@@ -448,7 +451,17 @@ class GeminiTTS:
             return "clear, warm, natural, calm slower pace"
         return "clear, warm, natural assistant voice"
 
+    def _bump_gen(self) -> int:
+        with self._gen_lock:
+            self._play_gen += 1
+            return self._play_gen
+
+    def _is_current(self, gen: int) -> bool:
+        with self._gen_lock:
+            return gen == self._play_gen and not self._stop_event.is_set()
+
     def stop(self) -> None:
+        self._bump_gen()
         self._stop_event.set()
         if sys.platform == "win32":
             try:
@@ -520,52 +533,67 @@ class GeminiTTS:
             raise TTSError("Gemini TTS response contained no audio data")
         return base64.b64decode(audio_b64)
 
-    def _play_wav_sync(self, wav_bytes: bytes) -> None:
-        if not wav_bytes or self._stop_event.is_set():
+    def _play_wav_sync(self, wav_bytes: bytes, gen: int | None = None) -> None:
+        if not wav_bytes:
             return
-        try:
-            import sounddevice as sd
-
-            with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                channels = wf.getnchannels()
-                sampwidth = wf.getsampwidth()
-                rate = wf.getframerate()
-                pcm = wf.readframes(wf.getnframes())
-            dtype = {1: "int8", 2: "int16", 4: "int32"}.get(sampwidth)
-            if not dtype or not pcm:
-                raise ValueError("unsupported WAV format")
-            chunk_bytes = max(channels * sampwidth, int(rate * 0.08) * channels * sampwidth)
-            with sd.RawOutputStream(samplerate=rate, channels=channels, dtype=dtype) as stream:
-                for off in range(0, len(pcm), chunk_bytes):
-                    if self._stop_event.is_set():
-                        break
-                    stream.write(pcm[off : off + chunk_bytes])
+        if gen is not None and not self._is_current(gen):
             return
-        except Exception:
-            pass
-        if sys.platform == "win32" and not self._stop_event.is_set():
-            import winsound
+        with self._play_lock:
+            if gen is not None and not self._is_current(gen):
+                return
+            if self._stop_event.is_set():
+                return
+            try:
+                import sounddevice as sd
 
-            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                    channels = wf.getnchannels()
+                    sampwidth = wf.getsampwidth()
+                    rate = wf.getframerate()
+                    pcm = wf.readframes(wf.getnframes())
+                dtype = {1: "int8", 2: "int16", 4: "int32"}.get(sampwidth)
+                if not dtype or not pcm:
+                    raise ValueError("unsupported WAV format")
+                chunk_bytes = max(channels * sampwidth, int(rate * 0.08) * channels * sampwidth)
+                with sd.RawOutputStream(samplerate=rate, channels=channels, dtype=dtype) as stream:
+                    for off in range(0, len(pcm), chunk_bytes):
+                        if gen is not None and not self._is_current(gen):
+                            break
+                        if self._stop_event.is_set():
+                            break
+                        stream.write(pcm[off : off + chunk_bytes])
+                return
+            except Exception:
+                pass
+            if sys.platform == "win32" and not self._stop_event.is_set() and (gen is None or self._is_current(gen)):
+                import winsound
+
+                winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
 
     async def speak(self, text: str) -> None:
         cleaned = (text or "").strip()
         if not cleaned:
             return
+        # Cancel any previous in-flight synthesis or active audio (including fallback)
+        # before starting this utterance so two voices can NEVER overlap.
+        self.stop()
+        gen = self._bump_gen()
         self._stop_event.clear()
         t0 = time.perf_counter()
         try:
             wav_bytes = await self.synthesize_wav(cleaned)
+            if not self._is_current(gen):
+                return
             self.last_ms = (time.perf_counter() - t0) * 1000
             self.last_backend = self.name
-            if self._stop_event.is_set():
-                return
-            await asyncio.to_thread(self._play_wav_sync, wav_bytes)
+            await asyncio.to_thread(self._play_wav_sync, wav_bytes, gen)
         except Exception:
-            if self._fallback is not None and not self._stop_event.is_set():
+            if self._fallback is not None and self._is_current(gen):
                 self.last_backend = self._fallback.name
                 self._fallback.speed = self.speed
                 await self._fallback.speak(cleaned)
+                return
+            if not self._is_current(gen):
                 return
             raise
 
