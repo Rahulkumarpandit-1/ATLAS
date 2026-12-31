@@ -45,8 +45,10 @@ from .context import ContextEngine
 from .context_watcher import ContextWatcher
 from .cooldowns import CooldownStore
 from .draw_overlay import get_draw_overlay
+from .early_exec import EarlyExecStats
 from .intent import resolve_intent
 from .live_voice import DEFAULT_LIVE_MODEL, GeminiLiveVoiceSession
+from .native_capture import NativeCaptureBridge
 from .override_watch import OverrideWatcher
 from .watchdog import SystemWatchdog
 from .patterns import (
@@ -220,6 +222,8 @@ class DesktopService:
         self.pairing = PairingRegistry(pairing_path)
         self.use_vault = (sys.platform == "win32") if use_credentials_vault is None else use_credentials_vault
         self.windows_client_bin = find_windows_client() if windows_client_bin is None else windows_client_bin
+        self.native_capture = NativeCaptureBridge(self.windows_client_bin)
+        self.early_stats = EarlyExecStats()
         self.mode: str = "dry-run"
         self.target_app: str = ""
         self.server_port: int = 8788
@@ -780,7 +784,7 @@ class DesktopService:
         from . import uia_fast
 
         label = str(args.get("label") or args.get("title") or args.get("name") or "")
-        verdict = safety_probe.probe_action(name, args, label=label)
+        verdict = await safety_probe.probe_action_with_monitor(name, args, label=label)
         if verdict.denied:
             return {"ok": False, "error": verdict.reason}
 
@@ -974,6 +978,7 @@ class DesktopService:
             execute_command=self.submit_command,
             resolve_approval=self.resolve_approval,
             direct_tool=self.handle_live_direct_tool,
+            capture_frame=self.native_capture.grab_frame_safe,
             on_state=_handle_live_state,
             model=model,
             device=self.mic_device,
@@ -982,7 +987,7 @@ class DesktopService:
         )
         lv.start(loop)
         self._live_voice = lv
-        return {"live": True, "model": model, "vision": enable_vision}
+        return {"live": True, "model": model, "vision": enable_vision, "capture": self.native_capture.status()}
 
     def stop_live_voice(self) -> dict[str, Any]:
         if self._live_voice is not None:
@@ -1145,6 +1150,8 @@ class DesktopService:
                 "path": str(self.windows_client_bin) if native else "",
                 "password_manager_blackout": native,
             },
+            "native_capture": self.native_capture.status(),
+            "early_exec": self.early_stats.to_dict(),
             "provider": self.provider,
             "providers": list(SUPPORTED_PROVIDERS),
             "allow_desktop_control": self.allow_desktop_control,
