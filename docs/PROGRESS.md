@@ -493,6 +493,10 @@
   - `src/freefall/desktop/draw_overlay.py`: replaced fullscreen chroma-key window with **4 tiny `3 px` hollow edge bars** (`Toplevel`, no fullscreen window, no `-transparentcolor`, true top-level HWND via `_real_top_hwnd()`).
   - `src/freefall/desktop/agent.py` + `service.py`: called `get_draw_overlay().clear()` *before* `element_state_at()`/`capture_region_gray()`/`click_at()`, flashed the hollow frame *after* verification, and replaced raw UIA debug strings on the pill with clean messages (`Switched to '...'` / `Clicked '...'`).
   - Verified `test_skydive_parity.py`, `test_computer_use.py`, `test_universal_eval.py`: **31 passed, 1 warning in 5.53 s**.
+- Cut Gemini Neural TTS voice delay with SSE streaming PCM, LRU cache & concise trimmer (2026-12-31):
+  - Measured live Gemini TTS delay after result text: unary `gemini-3.8-flash-lite-tts` **`5,529 ms`**, `gemini-3.8-flash-tts` **`7,447 ms`**; SSE `stream: true` raw 24 kHz PCM16 **`3,465 ms` time-to-first-audio** (`9` chunks, `5,570 ms` total).
+  - `src/freefall/audio/tts.py`: added `stream_and_play_pcm()` (SSE `stream: true`, `step.delta` audio played directly via `sounddevice` with instant `stream.abort()`), 64-entry LRU `_pcm_cache` (`~2 ms` instant playback on repeated confirmations, 0 API quota burn), and `_speakable_text()` (strips URLs/markdown and trims long replies to ≤180 chars).
+  - Added `test_gemini_tts_cache_and_speakable_trimmer`. Verified `test_tts.py`, `test_desktop_voice.py`: **24 passed, 1 warning in 15.32 s**.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

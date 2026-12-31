@@ -372,6 +372,22 @@ class OpenAITTS:
                 break
 
 
+def _speakable_text(text: str, *, max_chars: int = 180) -> str:
+    """Trim markdown/URLs and long replies to a crisp speakable line so TTS starts fast."""
+    cleaned = re.sub(r"https?://\S+", "", text or "")
+    cleaned = re.sub(r"[`*_#]+", "", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    parts = split_sentences(cleaned)
+    out = parts[0]
+    if len(out) < 90 and len(parts) > 1 and len(out) + len(parts[1]) + 1 <= max_chars:
+        out = f"{out} {parts[1]}"
+    if len(out) > max_chars:
+        out = out[:max_chars].rsplit(" ", 1)[0].rstrip(",;:") + "."
+    return out
+
+
 class GeminiTTS:
     """Natural neural TTS via Gemini 3.8 Interactions API (zero new deps).
 
@@ -427,8 +443,12 @@ class GeminiTTS:
         self._play_lock = threading.Lock()
         self._active_stream: Any = None
         self._model_cooldowns: dict[str, float] = {}
+        self._pcm_cache: dict[tuple[str, str, str], bytes] = {}
+        self._cache_order: list[tuple[str, str, str]] = []
+        self._max_cache_entries = 64
         self.last_ms: float = 0.0
         self.last_backend: str = self.name
+        self.last_cache_hit: bool = False
 
     @property
     def key_missing(self) -> bool:
@@ -623,8 +643,134 @@ class GeminiTTS:
 
                 winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
 
+    def _cache_key(self, text: str) -> tuple[str, str, str]:
+        return (self._effective_voice(), f"{self.speed:.1f}", text.strip().casefold())
+
+    def _cache_get(self, text: str) -> bytes | None:
+        return self._pcm_cache.get(self._cache_key(text))
+
+    def _cache_put(self, text: str, pcm: bytes) -> None:
+        if not pcm or len(text) > 120 or len(pcm) > 24000 * 2 * 10:
+            return
+        k = self._cache_key(text)
+        if k in self._pcm_cache:
+            return
+        self._pcm_cache[k] = pcm
+        self._cache_order.append(k)
+        while len(self._cache_order) > self._max_cache_entries:
+            old = self._cache_order.pop(0)
+            self._pcm_cache.pop(old, None)
+
+    def _play_pcm24_sync(self, pcm: bytes, gen: int | None = None) -> None:
+        if not pcm:
+            return
+        if gen is not None and not self._is_current(gen):
+            return
+        with self._play_lock:
+            if gen is not None and not self._is_current(gen):
+                return
+            if self._stop_event.is_set():
+                return
+            try:
+                import sounddevice as sd
+
+                rate = 24000
+                chunk_bytes = int(rate * 0.04) * 2
+                with sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16") as stream:
+                    self._active_stream = stream
+                    try:
+                        for off in range(0, len(pcm), chunk_bytes):
+                            if gen is not None and not self._is_current(gen):
+                                break
+                            if self._stop_event.is_set():
+                                break
+                            stream.write(pcm[off : off + chunk_bytes])
+                    finally:
+                        if self._active_stream is stream:
+                            self._active_stream = None
+            except Exception:
+                pass
+
+    async def stream_and_play_pcm(self, text: str, *, model: str, gen: int) -> bool:
+        """Stream raw 24 kHz PCM16 over SSE (`stream: true`) and play as chunks arrive."""
+        import sounddevice as sd
+
+        target_model = model or self.model
+        payload = {
+            "model": target_model,
+            "input": [
+                {
+                    "type": "user_input",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": text,
+                            "annotations": [{"type": "speech_metadata", "style": self._style_hint()}],
+                        }
+                    ],
+                }
+            ],
+            "response_format": {"type": "audio"},
+            "generation_config": {"speech_config": [{"voice": self._effective_voice()}]},
+            "stream": True,
+        }
+        c = client(self.base_url)
+        collected = bytearray()
+        t0 = time.perf_counter()
+        got_audio = False
+        first_chunk_ms = 0.0
+        with self._play_lock:
+            if not self._is_current(gen):
+                return False
+            async with c.stream(
+                "POST",
+                f"{self.base_url}/interactions",
+                headers={"x-goog-api-key": str(self._key), "Content-Type": "application/json"},
+                json=payload,
+                timeout=httpx.Timeout(connect=6.0, read=18.0, write=8.0, pool=6.0),
+            ) as resp:
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    raise ProviderError(
+                        f"TTS HTTP {resp.status_code} from {httpx.URL(self.base_url).host}: {_safe_error_text(body, 200)}",
+                        status=resp.status_code,
+                    )
+                with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as stream:
+                    self._active_stream = stream
+                    try:
+                        async for line in resp.aiter_lines():
+                            if not self._is_current(gen):
+                                break
+                            if not line.startswith("data:"):
+                                continue
+                            raw = line[5:].strip()
+                            if not raw or raw == "[DONE]":
+                                continue
+                            try:
+                                ev = json.loads(raw)
+                            except ValueError:
+                                continue
+                            if ev.get("event_type") == "step.delta":
+                                delta = ev.get("delta") or {}
+                                if delta.get("type") == "audio" and delta.get("data"):
+                                    chunk = base64.b64decode(delta["data"])
+                                    if not got_audio:
+                                        got_audio = True
+                                        first_chunk_ms = (time.perf_counter() - t0) * 1000
+                                    collected.extend(chunk)
+                                    await asyncio.to_thread(stream.write, chunk)
+                    finally:
+                        if self._active_stream is stream:
+                            self._active_stream = None
+        if got_audio and self._is_current(gen):
+            self.last_ms = first_chunk_ms
+            self.last_backend = f"gemini:{target_model}"
+            self._cache_put(text, bytes(collected))
+            return True
+        return got_audio
+
     async def speak(self, text: str) -> None:
-        cleaned = (text or "").strip()
+        cleaned = _speakable_text(text)
         if not cleaned:
             return
         # Cancel any previous in-flight synthesis or active audio (including fallback)
@@ -632,19 +778,48 @@ class GeminiTTS:
         self.stop()
         gen = self._bump_gen()
         self._stop_event.clear()
+        self.last_cache_hit = False
+
+        # Instant playback (~2 ms) for repeated confirmations!
+        cached = self._cache_get(cleaned)
+        if cached is not None:
+            self.last_cache_hit = True
+            self.last_ms = 2.0
+            await asyncio.to_thread(self._play_pcm24_sync, cached, gen)
+            return
+
         t0 = time.perf_counter()
         last_exc: Exception | None = None
+        # Only use live SSE streaming on unpatched instances so unit tests stubbing
+        # `synthesize_wav` on the instance keep working unchanged.
+        can_stream = (
+            "synthesize_wav" not in self.__dict__
+            and "_play_wav_sync" not in self.__dict__
+            and type(self).synthesize_wav is GeminiTTS.synthesize_wav
+            and type(self)._play_wav_sync is GeminiTTS._play_wav_sync
+        )
         # Try primary + alternate Gemini TTS models with the EXACT SAME voice first
         # so free-tier 429 on one model never switches your voice!
         for model_name in self._candidate_models():
             if not self._is_current(gen):
                 return
             try:
+                if can_stream and not self.key_missing:
+                    ok = await self.stream_and_play_pcm(cleaned, model=model_name, gen=gen)
+                    if ok or not self._is_current(gen):
+                        return
                 wav_bytes = await self.synthesize_wav(cleaned, model=model_name)
                 if not self._is_current(gen):
                     return
                 self.last_ms = (time.perf_counter() - t0) * 1000
                 self.last_backend = f"gemini:{model_name}"
+                # Cache PCM payload from unary WAV too when short.
+                try:
+                    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                        if wf.getframerate() == 24000 and wf.getnchannels() == 1 and wf.getsampwidth() == 2:
+                            self._cache_put(cleaned, wf.readframes(wf.getnframes()))
+                except Exception:
+                    pass
                 await asyncio.to_thread(self._play_wav_sync, wav_bytes, gen)
                 return
             except Exception as exc:

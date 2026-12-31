@@ -200,6 +200,36 @@ def test_gemini_tts_429_stays_on_same_voice_and_matches_fallback_gender(monkeypa
     assert tts2._candidate_models() == ["gemini-3.8-flash-tts"]
 
 
+def test_gemini_tts_cache_and_speakable_trimmer(monkeypatch):
+    from freefall.audio.tts import _speakable_text
+
+    # Concise trimmer drops URLs/markdown and caps long responses.
+    long_msg = "**Results** https://example.com/very/long/url " + ("word " * 80)
+    trimmed = _speakable_text(long_msg)
+    assert "https://" not in trimmed
+    assert "**" not in trimmed
+    assert len(trimmed) <= 185
+
+    # Cache hit skips network synthesis completely (~2 ms).
+    tts = GeminiTTS("gemini-3.8-flash-lite-tts", "dummy-key", voice="aoede")
+    calls = {"n": 0}
+    played: list[bytes] = []
+
+    tts._cache_put("Opened Chrome.", b"\x00\x00" * 100)
+    monkeypatch.setattr(tts, "_play_pcm24_sync", lambda pcm, gen=None: played.append(pcm))
+
+    async def fail_if_called(*_a, **_kw):
+        calls["n"] += 1
+        raise AssertionError("network should not be called on cache hit")
+
+    monkeypatch.setattr(tts, "stream_and_play_pcm", fail_if_called)
+    monkeypatch.setattr(tts, "synthesize_wav", fail_if_called)
+    asyncio.run(tts.speak("Opened Chrome."))
+    assert tts.last_cache_hit is True
+    assert calls["n"] == 0
+    assert len(played) == 1
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows System.Speech only")
 def test_windows_tts_lists_voices_and_closes():
     tts = WindowsSystemSpeechTTS()
