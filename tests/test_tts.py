@@ -118,7 +118,7 @@ def test_gemini_tts_supersedes_inflight_utterance_no_overlap(monkeypatch):
     fb = FakeTTS(name="windows")
     tts = GeminiTTS("gemini-3.8-flash-lite-tts", "dummy-key", voice="aoede", fallback=fb)
 
-    async def fake_synth(text: str) -> bytes:
+    async def fake_synth(text: str, *, model: str | None = None) -> bytes:
         if text == "first":
             started_first.set()
             await release_first.wait()
@@ -143,6 +143,41 @@ def test_gemini_tts_supersedes_inflight_utterance_no_overlap(monkeypatch):
     # Stale "first" synthesis MUST be dropped; only "second" plays!
     assert played == ["WAV2"]
     assert fb.spoken == []
+
+
+def test_gemini_tts_429_stays_on_same_voice_and_matches_fallback_gender(monkeypatch):
+    from freefall.providers.base import ProviderError
+
+    tried_models: list[str] = []
+    fb = FakeTTS(name="windows", voice="")
+    tts = GeminiTTS("gemini-3.8-flash-lite-tts", "dummy-key", voice="aoede", fallback=fb)
+
+    async def fail_lite(text: str, *, model: str | None = None) -> bytes:
+        tried_models.append(str(model))
+        if model == "gemini-3.8-flash-lite-tts":
+            raise ProviderError("TTS HTTP 429: limit: 10 requests per day", status=429)
+        return b"WAV_OK"
+
+    played: list[str] = []
+    monkeypatch.setattr(tts, "synthesize_wav", fail_lite)
+    monkeypatch.setattr(tts, "_play_wav_sync", lambda wb, gen=None: played.append(wb.decode()))
+
+    # 1. On 429 in flash-lite-tts, MUST switch model to flash-tts while KEEPING voice='aoede' (no fallback to David/Zira!).
+    asyncio.run(tts.speak("hello"))
+    assert tried_models == ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-tts"]
+    assert played == ["WAV_OK"]
+    assert tts.last_backend == "gemini:gemini-3.8-flash-tts"
+    assert fb.spoken == []
+
+    # 2. Next call skips cooled-down flash-lite-tts immediately (0 extra 429 round-trips).
+    tried_models.clear()
+    asyncio.run(tts.speak("again"))
+    assert tried_models == ["gemini-3.8-flash-tts"]
+
+    # 3. Matching Windows fallback voice locks gender (female -> Zira, male -> David).
+    assert tts._matching_fallback_voice() == "Microsoft Zira Desktop"
+    tts.voice = "achird"
+    assert tts._matching_fallback_voice() == "Microsoft David Desktop"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows System.Speech only")

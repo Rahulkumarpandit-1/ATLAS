@@ -381,6 +381,7 @@ class GeminiTTS:
     """
 
     DEFAULT_MODEL = "gemini-3.8-flash-lite-tts"
+    FALLBACK_MODELS: tuple[str, ...] = ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts")
     DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     VOICES: tuple[dict[str, str], ...] = (
         {"name": "aoede", "gender": "Female", "culture": "en-US"},
@@ -422,6 +423,7 @@ class GeminiTTS:
         self._gen_lock = threading.Lock()
         self._play_gen: int = 0
         self._play_lock = threading.Lock()
+        self._model_cooldowns: dict[str, float] = {}
         self.last_ms: float = 0.0
         self.last_backend: str = self.name
 
@@ -443,6 +445,22 @@ class GeminiTTS:
         if any(w in v for w in ("david", "mark", "male", "man", "boy")):
             return "achird"
         return "aoede"
+
+    def _voice_gender(self) -> str:
+        eff = self._effective_voice()
+        for v in self.VOICES:
+            if v["name"] == eff:
+                return v["gender"]
+        return "Female"
+
+    def _matching_fallback_voice(self) -> str:
+        """Keep fallback voice gender locked to the user's selected voice (never flip female -> male)."""
+        return "Microsoft David Desktop" if self._voice_gender() == "Male" else "Microsoft Zira Desktop"
+
+    def _candidate_models(self) -> list[str]:
+        now = time.monotonic()
+        ordered = [self.model] + [m for m in self.FALLBACK_MODELS if m != self.model]
+        return [m for m in ordered if self._model_cooldowns.get(m, 0.0) <= now]
 
     def _style_hint(self) -> str:
         if self.speed >= 1.25:
@@ -481,15 +499,16 @@ class GeminiTTS:
         if isinstance(self._fallback, WindowsSystemSpeechTTS):
             self._fallback.close()
 
-    async def synthesize_wav(self, text: str) -> bytes:
+    async def synthesize_wav(self, text: str, *, model: str | None = None) -> bytes:
         """Fetch WAV bytes from Gemini 3.8 TTS Interactions API."""
         cleaned = (text or "").strip()
         if not cleaned:
             return b""
         if self.key_missing:
             raise TTSError(f"no API key for TTS {self.name}")
+        target_model = model or self.model
         payload = {
-            "model": self.model,
+            "model": target_model,
             "input": [
                 {
                     "type": "user_input",
@@ -580,22 +599,41 @@ class GeminiTTS:
         gen = self._bump_gen()
         self._stop_event.clear()
         t0 = time.perf_counter()
-        try:
-            wav_bytes = await self.synthesize_wav(cleaned)
+        last_exc: Exception | None = None
+        # Try primary + alternate Gemini TTS models with the EXACT SAME voice first
+        # so free-tier 429 on one model never switches your voice!
+        for model_name in self._candidate_models():
             if not self._is_current(gen):
                 return
-            self.last_ms = (time.perf_counter() - t0) * 1000
-            self.last_backend = self.name
-            await asyncio.to_thread(self._play_wav_sync, wav_bytes, gen)
-        except Exception:
-            if self._fallback is not None and self._is_current(gen):
-                self.last_backend = self._fallback.name
-                self._fallback.speed = self.speed
-                await self._fallback.speak(cleaned)
+            try:
+                wav_bytes = await self.synthesize_wav(cleaned, model=model_name)
+                if not self._is_current(gen):
+                    return
+                self.last_ms = (time.perf_counter() - t0) * 1000
+                self.last_backend = f"gemini:{model_name}"
+                await asyncio.to_thread(self._play_wav_sync, wav_bytes, gen)
                 return
-            if not self._is_current(gen):
-                return
-            raise
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                if "429" in msg or "rate limit" in msg or "quota" in msg:
+                    self._model_cooldowns[model_name] = time.monotonic() + (1800.0 if "per day" in msg else 120.0)
+                    continue
+                if "no api key" in msg:
+                    break
+                continue
+        if self._fallback is not None and self._is_current(gen):
+            self.last_backend = self._fallback.name
+            self._fallback.speed = self.speed
+            if isinstance(self._fallback, WindowsSystemSpeechTTS):
+                self._fallback.voice = self._matching_fallback_voice()
+            await self._fallback.speak(cleaned)
+            return
+        if not self._is_current(gen):
+            return
+        if last_exc is not None:
+            raise last_exc
+        raise TTSError("All Gemini TTS models are temporarily rate-limited.")
 
 
 def make_tts(

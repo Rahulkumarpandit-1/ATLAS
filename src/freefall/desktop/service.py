@@ -331,7 +331,9 @@ class DesktopService:
     def _build_tts(self, spec: str, *, voice: str = "", speed: float = 1.0) -> TTS:
         fallback: TTS | None = None
         if spec.startswith("gemini:") and sys.platform == "win32":
-            fallback = WindowsSystemSpeechTTS(speed=speed)
+            male_names = {v["name"] for v in GeminiTTS.VOICES if v["gender"] == "Male"}
+            fb_voice = "Microsoft David Desktop" if (voice or "").strip().casefold() in male_names else "Microsoft Zira Desktop"
+            fallback = WindowsSystemSpeechTTS(voice=fb_voice, speed=speed)
         if spec.startswith("gemini:"):
             self.hydrate_vault_keys()
         return make_tts(spec, self.cfg, voice=voice, speed=speed, fallback=fallback)
