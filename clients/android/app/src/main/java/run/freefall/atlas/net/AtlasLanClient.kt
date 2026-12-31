@@ -106,4 +106,31 @@ class AtlasLanClient(
             return JSONObject(body)
         }
     }
+
+    fun alerts(): JSONObject {
+        val req = Request.Builder()
+            .url("${baseUrl()}/lan/alerts")
+            .withDeviceAuth()
+            .get()
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { "Alerts failed (${resp.code}): $body" }
+            return JSONObject(body)
+        }
+    }
+
+    fun answerApproval(approved: Boolean): JSONObject {
+        val payload = JSONObject().put("approved", approved)
+        val req = Request.Builder()
+            .url("${baseUrl()}/lan/approval")
+            .withDeviceAuth()
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val body = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { "Approval failed (${resp.code}): $body" }
+            return JSONObject(body)
+        }
+    }
 }

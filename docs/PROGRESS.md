@@ -417,6 +417,12 @@
   - Wired `POST /api/voice/live/start`, `POST /api/voice/live/stop`, and **Start Live Voice (Gemini 4)** button into `service.py`, `app.py`, `static/index.html`, and `static/app.js` (strictly opt-in, off by default).
   - Added `clients/android/app/src/main/java/run/freefall/atlas/net/AtlasLanClient.kt` (OkHttp client targeting `lan_bridge.py` with runtime Keystore bearer auth). Android SDK (`android-35`/`36`, Java 21) is installed, **but APK build was intentionally skipped because `C:` drive has only `0.16 GB` free** (`D:` has `68.38 GB` free — free space on `C:` or point Gradle/temp to `D:\dev\gradle` before building).
   - Added `tests/test_live_voice.py`.
+- System Health Watchdog, remote phone Approve/Deny, verified `ui_hint` learning & Android UI wiring (2026-12-31):
+  - `src/freefall/desktop/watchdog.py`: added zero-dep `SystemWatchdog` monitoring disk free space (`C:`/`D:`), pending approvals, rate-limit storms, and redacted recent errors.
+  - `src/freefall/desktop/agent.py`: auto-persists verified per-app `ui_hint` entries in `MemoryStore` whenever `_click_and_verify()` confirms a real UIA state flip (scoped strictly by `app_exe`, never secrets, never modifies code) and records bounded redacted `recent_failures`.
+  - `src/freefall/desktop/service.py` + `app.py` + `src/freefall/server/lan_bridge.py`: exposed auth-protected `/api/alerts`, `/api/alerts/{id}/ack`, `/lan/alerts`, and `/lan/approval` (remote Approve/Deny from paired Android phone).
+  - `clients/android/.../AtlasLanClient.kt` + `AtlasApp.kt`: wired real OkHttp LAN pairing, command sending, task cancel, health alerts, and remote Approve/Deny UI.
+  - Added `tests/test_watchdog_and_lan.py`.
 - Window fast paths & inline open-window context (2026-12-25):
   - Live session measured `21,988 ms` (`"open anti-gravity existing"`), `12,470 ms` (`"close the tab"`), and an `xkcd.com/353/` hallucination when running multi-step `list_windows` on Gemini fallback.
   - Added zero-LLM `_EXISTING_OPEN_RE` (instant window focus) and approval-gated `_CLOSE_WIN_RE` (instant `Approve` / `Deny` popup, no LLM wait, `hwnd`-exact `close_window()`) in `service.py` + `windows_ops.py`.

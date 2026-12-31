@@ -92,11 +92,42 @@ def create_lan_bridge_app(service: Any, pairing: PairingRegistry) -> Starlette:
         cancelled = service.cancel_active_task_only(f"Cancelled from {dev.device_name}")
         return JSONResponse({"cancelled": cancelled})
 
+    async def alerts(request: Request) -> JSONResponse:
+        dev = _auth_device(request)
+        if dev is None:
+            return JSONResponse({"error": "unauthorized device"}, status_code=401)
+        health = service.check_health()
+        return JSONResponse(
+            {
+                "ok": health["ok"],
+                "disks": health["disks"],
+                "pending_approval": health["pending_approval"],
+                "alerts": health["alerts"],
+            }
+        )
+
+    async def approval(request: Request) -> JSONResponse:
+        dev = _auth_device(request)
+        if dev is None:
+            return JSONResponse({"error": "unauthorized device"}, status_code=401)
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        if "approved" not in body or not isinstance(body["approved"], bool):
+            return JSONResponse({"error": "boolean 'approved' field is required"}, status_code=400)
+        resolved = service.resolve_approval(bool(body["approved"]))
+        if resolved is None:
+            return JSONResponse({"error": "no pending approval"}, status_code=404)
+        return JSONResponse({"resolved": resolved, "by_device": dev.device_name})
+
     routes = [
         Route("/lan/ping", ping, methods=["GET"]),
         Route("/lan/pair", pair_request, methods=["POST"]),
         Route("/lan/status", status, methods=["GET"]),
         Route("/lan/command", command, methods=["POST"]),
         Route("/lan/cancel", cancel, methods=["POST"]),
+        Route("/lan/alerts", alerts, methods=["GET"]),
+        Route("/lan/approval", approval, methods=["POST"]),
     ]
     return Starlette(routes=routes)

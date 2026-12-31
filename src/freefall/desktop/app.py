@@ -314,6 +314,14 @@ def create_app(
         res = await asyncio.to_thread(cdp.launch_chrome_cdp, url="https://www.google.com/")
         return JSONResponse(res, status_code=200 if res.get("ok") else 400)
 
+    async def api_alerts(_request: Request) -> JSONResponse:
+        return JSONResponse(svc.check_health())
+
+    async def api_alert_ack(request: Request) -> JSONResponse:
+        alert_id = int(request.path_params["alert_id"])
+        ok = svc.watchdog.acknowledge(alert_id)
+        return JSONResponse({"acknowledged": ok}, status_code=200 if ok else 404)
+
     routes = [
         Route("/", index, methods=["GET"]),
         Route("/view", view_page, methods=["GET"]),
@@ -356,6 +364,8 @@ def create_app(
         Route("/api/pairing/devices/{device_id}", api_pairing_revoke, methods=["DELETE"]),
         Route("/api/browser/cdp", api_cdp_status, methods=["GET"]),
         Route("/api/browser/cdp/launch", api_cdp_launch, methods=["POST"]),
+        Route("/api/alerts", api_alerts, methods=["GET"]),
+        Route("/api/alerts/{alert_id:int}/ack", api_alert_ack, methods=["POST"]),
     ]
 
     app = Starlette(routes=routes, lifespan=lifespan)

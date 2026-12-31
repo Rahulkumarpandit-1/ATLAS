@@ -402,6 +402,7 @@ class AgentCore:
         self._last_ui_hwnd: int = 0
         self._adapters = AdapterRegistry()
         self._scratchpad: dict[str, dict[str, Any]] = {}
+        self.recent_failures: list[dict[str, Any]] = []
 
     def _groq_key(self) -> str | None:
         return os.environ.get("GROQ_API_KEY") or self.cfg.api_key("groq")
@@ -570,6 +571,20 @@ class AgentCore:
         if uia_changed is not None:
             res["uia_state_changed"] = uia_changed
             res["uia_verification"] = uia_note
+            # Safe bounded self-learning: persist ONLY verified per-app UI state transitions
+            # (strictly scoped by app_exe, never secrets, never modifies code or safety rules).
+            if uia_changed is True and label:
+                app_exe = ""
+                if self._context_engine is not None:
+                    try:
+                        app_exe = self._context_engine.snapshot().active_exe
+                    except Exception:
+                        app_exe = ""
+                if app_exe:
+                    try:
+                        self.memory.record_ui_hint(app_exe, f"verified:{label[:40]}", f"{tool_name} verified ({uia_note[:100]})")
+                    except MemoryError:
+                        pass
         res["grounded"] = {
             "source": grounded.get("source", "vision"),
             "label": label,
@@ -578,6 +593,18 @@ class AgentCore:
             "confidence": grounded.get("confidence", 0.9),
         }
         return res
+
+    def record_failure(self, tool_name: str, error: str, *, app_exe: str = "") -> None:
+        """Store bounded redacted failure diagnostic (no secrets, never edits code)."""
+        entry = {
+            "tool": str(tool_name)[:40],
+            "app_exe": str(app_exe)[:60],
+            "error": redact(str(error))[:220],
+            "ts": time.time(),
+        }
+        self.recent_failures.append(entry)
+        if len(self.recent_failures) > 25:
+            del self.recent_failures[:-25]
 
     async def _refresh_ui_snapshot(self, hwnd: int = 0, *, timeout_s: float = 1.2) -> None:
         """Refresh the cached live interactive UIA element map quickly without stalling Vision."""
@@ -1182,7 +1209,9 @@ class AgentCore:
                             browser_opened_this_run = True
                         task.mark_completed(action_id)
                     else:
-                        task.mark_failed(action_id, str(result.get("error", "failed")))
+                        err_txt = str(result.get("error", "failed"))
+                        self.record_failure(fn_name, err_txt)
+                        task.mark_failed(action_id, err_txt)
                 messages.append({"role": "tool", "tool_call_id": tc_id, "content": json.dumps(result, ensure_ascii=False)})
             if not task.is_terminal and task.state != TaskState.PLANNING:
                 task.transition(TaskState.PLANNING, "evaluating tool results")

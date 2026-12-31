@@ -44,6 +44,7 @@ from .context import ContextEngine
 from .cooldowns import CooldownStore
 from .intent import resolve_intent
 from .live_voice import DEFAULT_LIVE_MODEL, GeminiLiveVoiceSession
+from .watchdog import SystemWatchdog
 from .patterns import (
     APPROVAL_STT_PROMPT as _APPROVAL_STT_PROMPT,
     ATLAS_SELF_CHECK_RE as _ATLAS_SELF_CHECK_RE,
@@ -220,6 +221,7 @@ class DesktopService:
         self.last_stt_used: str = self.stt_spec
         cooldown_dir = Path(memory_path).parent if str(memory_path) != ":memory:" else data_dir
         self._cooldowns = CooldownStore(cooldown_dir / "provider_cooldowns.json")
+        self.watchdog = SystemWatchdog()
         self._stt_cooldowns: dict[str, float] = {}
         self.stt_language: str = self.cfg.stt_language or "en"
         self.mic_device: int | None = None
@@ -871,8 +873,26 @@ class DesktopService:
             "memory_count": len(self.memory.list()),
             "last_intent": self.last_intent_log,
             "last_error": redact(self._last_error) if self._last_error else "",
+            "recent_failures": list(self.agent.recent_failures[-5:]),
+            "open_alerts": len(self.watchdog.list_alerts(only_open=True)),
             "keys": self.key_statuses(),
         }
+
+    def check_health(self) -> dict[str, Any]:
+        pending = (
+            {
+                "task_id": self._pending_approval.task_id,
+                "tool_name": self._pending_approval.tool_name,
+                "summary": self._pending_approval.summary,
+            }
+            if self._pending_approval is not None
+            else None
+        )
+        return self.watchdog.check_health(
+            pending_approval=pending,
+            active_cooldowns=self._cooldowns.active(),
+            last_error=self._last_error,
+        )
 
     def update_settings(self, data: dict[str, Any]) -> dict[str, Any]:
         if "provider" in data:
