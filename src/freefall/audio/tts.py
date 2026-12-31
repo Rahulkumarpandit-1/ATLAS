@@ -148,6 +148,13 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
                 $out = @{ event = 'voices'; voices = $names } | ConvertTo-Json -Compress
                 [Console]::Out.WriteLine($out)
             }
+            'voices_info' {
+                $items = @($synth.GetInstalledVoices() | Where-Object { $_.Enabled } | ForEach-Object {
+                    @{ name = [string]$_.VoiceInfo.Name; gender = [string]$_.VoiceInfo.Gender; culture = [string]$_.VoiceInfo.Culture }
+                })
+                $out = @{ event = 'voices_info'; voices = $items } | ConvertTo-Json -Compress -Depth 4
+                [Console]::Out.WriteLine($out)
+            }
             'quit' {
                 $synth.SpeakAsyncCancelAll()
                 $synth.Dispose()
@@ -252,6 +259,23 @@ class WindowsSystemSpeechTTS:
         msg = self._send({"op": "voices"})
         voices = msg.get("voices")
         return [str(v) for v in voices] if isinstance(voices, list) else []
+
+    def list_voice_profiles(self) -> list[dict[str, str]]:
+        msg = self._send({"op": "voices_info"})
+        voices = msg.get("voices")
+        if isinstance(voices, dict):
+            voices = [voices]
+        if not isinstance(voices, list):
+            return []
+        return [
+            {
+                "name": str(v.get("name", "")),
+                "gender": str(v.get("gender", "")),
+                "culture": str(v.get("culture", "")),
+            }
+            for v in voices
+            if isinstance(v, dict) and v.get("name")
+        ]
 
     def close(self) -> None:
         with self._lock:

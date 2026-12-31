@@ -72,6 +72,11 @@ from .patterns import (
     STT_VOCAB_PROMPT,
     SWITCH_RE as _SWITCH_RE,
     TAKE_SCREENSHOT_RE as _TAKE_SCREENSHOT_RE,
+    TTS_CHANGE_VOICE_RE as _TTS_CHANGE_VOICE_RE,
+    TTS_INFO_RE as _TTS_INFO_RE,
+    TTS_SPEED_RE as _TTS_SPEED_RE,
+    TTS_START_SPEAK_RE as _TTS_START_SPEAK_RE,
+    TTS_STOP_SPEAK_RE as _TTS_STOP_SPEAK_RE,
     VOICE_APPROVE_PHRASES as _VOICE_APPROVE_PHRASES,
     VOICE_DENY_PHRASES as _VOICE_DENY_PHRASES,
     VOICE_SLEEP_RE as _VOICE_SLEEP_RE,
@@ -208,8 +213,10 @@ class DesktopService:
         self.windows_client_bin = find_windows_client() if windows_client_bin is None else windows_client_bin
         self.mode: str = "dry-run"
         self.target_app: str = ""
+        self.server_port: int = 8788
         self._prefs_path: Path = data_dir / "desktop_prefs.json"
-        self.allow_desktop_control: bool = self._load_control_pref()
+        prefs = self._load_prefs()
+        self.allow_desktop_control: bool = bool(prefs.get("allow_desktop_control", False))
 
         self.provider: str = "fake:demo"
         if self.cfg.api_key("groq") or self._vault_has("GROQ_API_KEY"):
@@ -247,6 +254,7 @@ class DesktopService:
             request_approval=self._wait_for_approval,
             on_control_required=self._notify_control_required,
             on_progress=lambda msg: self._emit_overlay("thinking", msg, force=True),
+            on_voice_settings=self.apply_voice_settings,
             context_engine=self.context,
             cooldown_store=self._cooldowns,
         )
@@ -277,10 +285,14 @@ class DesktopService:
                 threading.Thread(target=_warm_local_stt, name="atlas-stt-warm", daemon=True).start()
 
         self.tts_spec: str = tts_spec if tts_spec is not None else ("windows" if sys.platform == "win32" else "off")
-        self.tts_enabled: bool = False
-        self.tts_voice: str = ""
-        self.tts_speed: float = 1.0
+        self.tts_enabled: bool = bool(prefs.get("tts_enabled", False))
+        self.tts_voice: str = str(prefs.get("tts_voice", "") or "")
+        try:
+            self.tts_speed: float = clamp_speed(float(prefs.get("tts_speed", 1.0)))
+        except (TypeError, ValueError):
+            self.tts_speed = 1.0
         self._tts: TTS = make_tts(self.tts_spec, self.cfg, voice=self.tts_voice, speed=self.tts_speed)
+        self._voice_profiles_cache: list[dict[str, str]] | None = None
 
         self._next_task_id = 1
         self._tasks: dict[int, TaskExecution] = {}
@@ -290,29 +302,41 @@ class DesktopService:
         self._messages: deque[ChatMessage] = deque(maxlen=200)
         self._last_error: str = ""
 
-    def _load_control_pref(self) -> bool:
+    def _load_prefs(self) -> dict[str, Any]:
         if not self.use_vault:
-            return False
+            return {}
         try:
             import json
 
             if self._prefs_path.is_file():
                 data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
-                return bool(data.get("allow_desktop_control", False))
+                return data if isinstance(data, dict) else {}
         except Exception:
             pass
-        return False
+        return {}
 
-    def _save_control_pref(self) -> None:
+    def _save_prefs(self) -> None:
         if not self.use_vault:
             return
         try:
             import json
 
             self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-            self._prefs_path.write_text(json.dumps({"allow_desktop_control": self.allow_desktop_control}), encoding="utf-8")
+            payload = {
+                "allow_desktop_control": self.allow_desktop_control,
+                "tts_enabled": self.tts_enabled,
+                "tts_voice": self.tts_voice,
+                "tts_speed": self.tts_speed,
+            }
+            self._prefs_path.write_text(json.dumps(payload), encoding="utf-8")
         except Exception:
             pass
+
+    def _load_control_pref(self) -> bool:
+        return bool(self._load_prefs().get("allow_desktop_control", False))
+
+    def _save_control_pref(self) -> None:
+        self._save_prefs()
 
     def _pick_default_stt(self) -> str:
         if os.environ.get("GROQ_API_KEY") or self._vault_has("GROQ_API_KEY"):
@@ -541,10 +565,10 @@ class DesktopService:
                     rate,
                     prompt=prompt,
                     cloud_only=True,
-                    allow_warm_local=(pending is not None),
+                    allow_warm_local=True,
                     per_provider_timeout_s=3.5,
                 ),
-                timeout=7.5 if pending is not None else 4.5,
+                timeout=7.5,
             )
         except Exception as exc:
             if pending is not None and self._pending_approval is pending:
@@ -936,19 +960,28 @@ class DesktopService:
         if self.mode == "background" and not self.target_app:
             self.mode = "dry-run"
             raise ValueError("background mode requires a target app (e.g. notepad or CalculatorApp)")
+        prefs_dirty = False
         if "tts_enabled" in data:
             self.tts_enabled = bool(data["tts_enabled"])
+            prefs_dirty = True
+            if not self.tts_enabled:
+                self.stop_speaking()
         if "tts_voice" in data:
             self.tts_voice = str(data["tts_voice"]).strip()
             self._tts.voice = self.tts_voice
+            prefs_dirty = True
         if "tts_speed" in data:
             self.tts_speed = clamp_speed(float(data["tts_speed"]))
             self._tts.speed = self.tts_speed
+            prefs_dirty = True
+        if prefs_dirty:
+            self._save_prefs()
         if "tts_spec" in data:
             spec = str(data["tts_spec"]).strip() or "off"
             old = self._tts
             self._tts = make_tts(spec, self.cfg, voice=self.tts_voice, speed=self.tts_speed)
             self.tts_spec = spec
+            self._voice_profiles_cache = None
             if isinstance(old, WindowsSystemSpeechTTS):
                 old.close()
         return self.status()
@@ -960,6 +993,83 @@ class DesktopService:
         if self._tts.voice:
             return [self._tts.voice]
         return []
+
+    def _get_voice_profiles(self) -> list[dict[str, str]]:
+        if self._voice_profiles_cache is not None:
+            return self._voice_profiles_cache
+        if isinstance(self._tts, WindowsSystemSpeechTTS):
+            profiles = self._tts.list_voice_profiles()
+            self._voice_profiles_cache = profiles
+            return profiles
+        if self._tts.voice:
+            return [{"name": self._tts.voice, "gender": "", "culture": ""}]
+        return []
+
+    def select_voice_by_hint(self, hint: str) -> tuple[str | None, list[dict[str, str]]]:
+        """Match a natural voice hint ('female', 'male', 'zira', 'david', etc.) against installed voices."""
+        clean = (hint or "").strip().casefold()
+        profiles = self._get_voice_profiles()
+        if not clean or not profiles:
+            return None, profiles
+        want_female = bool(re.search(r"\b(?:female|woman|girl|lady|she|her)\b", clean))
+        want_male = not want_female and bool(re.search(r"\b(?:male|man|boy|guy|he|him)\b", clean))
+        if want_female:
+            match = next((p for p in profiles if "female" in p.get("gender", "").casefold()), None)
+            if match is None:
+                match = next((p for p in profiles if any(n in p["name"].casefold() for n in ("zira", "aria", "jenny", "ava", "hazel", "susan"))), None)
+            if match:
+                return match["name"], profiles
+        if want_male:
+            match = next((p for p in profiles if p.get("gender", "").casefold() == "male"), None)
+            if match is None:
+                match = next((p for p in profiles if any(n in p["name"].casefold() for n in ("david", "mark", "george", "guy"))), None)
+            if match:
+                return match["name"], profiles
+        exact = next((p for p in profiles if p["name"].casefold() == clean), None)
+        if exact:
+            return exact["name"], profiles
+        partial = next((p for p in profiles if clean in p["name"].casefold()), None)
+        if partial:
+            return partial["name"], profiles
+        return None, profiles
+
+    async def apply_voice_settings(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Apply ATLAS's own voice/TTS preferences safely (never touches Windows Narrator or permissions)."""
+        changed: list[str] = []
+        if "tts_voice" in args and str(args["tts_voice"] or "").strip():
+            hint = str(args["tts_voice"]).strip()
+            matched, profiles = await asyncio.to_thread(self.select_voice_by_hint, hint)
+            if not matched:
+                available = ", ".join(p["name"] for p in profiles) or "none installed"
+                return {"ok": False, "error": f"No voice matching '{hint}'. Installed voices: {available}."}
+            self.tts_voice = matched
+            self._tts.voice = matched
+            changed.append(f"voice={matched}")
+            # Switching voice implies the user wants to hear ATLAS in that voice.
+            if "tts_enabled" not in args:
+                self.tts_enabled = True
+                changed.append("speech=on")
+        if "tts_speed" in args and args["tts_speed"] is not None:
+            self.tts_speed = clamp_speed(float(args["tts_speed"]))
+            self._tts.speed = self.tts_speed
+            changed.append(f"speed={self.tts_speed:.1f}x")
+        if "tts_enabled" in args and args["tts_enabled"] is not None:
+            self.tts_enabled = bool(args["tts_enabled"])
+            changed.append(f"speech={'on' if self.tts_enabled else 'off'}")
+            if not self.tts_enabled:
+                self.stop_speaking()
+        if changed:
+            self._save_prefs()
+        speak_now = str(args.get("speak_now") or "").strip()
+        if speak_now and self.tts_enabled:
+            await self._safe_speak(speak_now)
+        return {
+            "ok": True,
+            "tts_enabled": self.tts_enabled,
+            "tts_voice": self.tts_voice or "system default",
+            "tts_speed": self.tts_speed,
+            "changed": changed,
+        }
 
     async def speak(self, text: str) -> None:
         cleaned = (text or "").strip()
@@ -1349,7 +1459,7 @@ class DesktopService:
             task.transition(TaskState.EXECUTING, "opening full view in Chrome")
             task.add_action("open_reply", "Open full view in Chrome")
             task.start_action("open_reply")
-            await asyncio.to_thread(windows_ops.open_url, "http://127.0.0.1:8788/view", browser="chrome")
+            await asyncio.to_thread(windows_ops.open_url, f"http://127.0.0.1:{self.server_port}/view", browser="chrome")
             task.mark_completed("open_reply")
             task.complete("Opened full view in Chrome.")
             return "Opened full view in Chrome.", "local"
@@ -1358,7 +1468,7 @@ class DesktopService:
             task.transition(TaskState.EXECUTING, "opening ATLAS dashboard and checking status")
             task.add_action("self_check", "Open ATLAS dashboard & check health")
             task.start_action("self_check")
-            await asyncio.to_thread(windows_ops.open_url, "http://127.0.0.1:8788/", browser="chrome")
+            await asyncio.to_thread(windows_ops.open_url, f"http://127.0.0.1:{self.server_port}/", browser="chrome")
             st = self.status()
             err = st["last_error"] or "none"
             summary = (
@@ -1406,6 +1516,72 @@ class DesktopService:
             task.mark_completed("voice_wake")
             task.complete("Listening resumed")
             return "I'm listening — how can I help?", "local"
+
+        if _TTS_STOP_SPEAK_RE.match(text):
+            task.transition(TaskState.EXECUTING, "muting ATLAS speech")
+            task.add_action("tts_off", "Stop speaking & mute TTS")
+            task.start_action("tts_off")
+            await self.apply_voice_settings({"tts_enabled": False})
+            task.mark_completed("tts_off")
+            task.complete("Speech muted")
+            return "Okay, I stopped speaking. Say 'turn on your voice' anytime to hear me again.", "local"
+
+        if _TTS_START_SPEAK_RE.match(text):
+            task.transition(TaskState.EXECUTING, "enabling ATLAS speech")
+            task.add_action("tts_on", "Enable TTS speech")
+            task.start_action("tts_on")
+            await self.apply_voice_settings({"tts_enabled": True})
+            task.mark_completed("tts_on")
+            voice_label = self.tts_voice or "the default voice"
+            msg = f"Yes, I can speak now using {voice_label}. How can I help?"
+            task.complete(msg)
+            return msg, "local"
+
+        if m := _TTS_CHANGE_VOICE_RE.match(text):
+            hint = (m.group(1) or m.group(2) or "").strip()
+            task.transition(TaskState.EXECUTING, f"changing ATLAS voice to '{hint}'")
+            task.add_action("tts_voice", f"Set ATLAS voice to '{hint}'")
+            task.start_action("tts_voice")
+            res = await self.apply_voice_settings({"tts_voice": hint, "tts_enabled": True})
+            if not res.get("ok"):
+                err = str(res.get("error") or f"Could not match voice '{hint}'")
+                task.mark_failed("tts_voice", err)
+                task.fail(err)
+                return err, "error"
+            task.mark_completed("tts_voice")
+            msg = f"Switched my voice to {res['tts_voice']}. Can you hear me clearly?"
+            task.complete(msg)
+            return msg, "local"
+
+        if m := _TTS_SPEED_RE.match(text):
+            low = text.casefold()
+            if "normal" in low or "reset" in low:
+                new_speed = 1.0
+            elif any(w in low for w in ("faster", "quicker", "speed up")):
+                new_speed = clamp_speed(self.tts_speed + 0.2)
+            else:
+                new_speed = clamp_speed(self.tts_speed - 0.2)
+            task.transition(TaskState.EXECUTING, f"setting speech speed to {new_speed:.1f}x")
+            task.add_action("tts_speed", f"Set speech speed to {new_speed:.1f}x")
+            task.start_action("tts_speed")
+            await self.apply_voice_settings({"tts_speed": new_speed, "tts_enabled": True})
+            task.mark_completed("tts_speed")
+            msg = f"Set my speaking speed to {new_speed:.1f}x."
+            task.complete(msg)
+            return msg, "local"
+
+        if _TTS_INFO_RE.match(text):
+            task.transition(TaskState.EXECUTING, "listing ATLAS voices")
+            task.add_action("tts_info", "Inspect available voices")
+            task.start_action("tts_info")
+            profiles = await asyncio.to_thread(self._get_voice_profiles)
+            names = ", ".join(f"{p['name']} ({p['gender']})" if p.get("gender") else p["name"] for p in profiles) or "none installed"
+            cur = self.tts_voice or "system default"
+            state = "ON" if self.tts_enabled else "OFF"
+            msg = f"Speech is {state}, voice: {cur}, speed: {self.tts_speed:.1f}x. Available: {names}."
+            task.mark_completed("tts_info")
+            task.complete(msg)
+            return msg, "local"
 
         if m := _EXISTING_OPEN_RE.match(text):
             q = m.group(1).strip()

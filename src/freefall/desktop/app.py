@@ -379,6 +379,7 @@ def run_server(*, host: str = "127.0.0.1", port: int = 8787, open_browser: bool 
     if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("ATLAS desktop UI binds strictly to loopback (127.0.0.1) for security")
     svc = DesktopService()
+    svc.server_port = port
     svc.hydrate_vault_keys()
     hotkey: GlobalHotkey | None = None
     loop_holder: dict[str, asyncio.AbstractEventLoop | None] = {"loop": None}

@@ -333,3 +333,113 @@ def test_transcribe_emits_offline_status_and_live_transcript_preview(tmp_path, m
         assert any("list windows" in t and "thinking" in t for t in texts)
     finally:
         svc.close()
+
+
+def test_natural_voice_settings_and_tts_toggle(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    monkeypatch.setattr(
+        svc,
+        "_get_voice_profiles",
+        lambda: [
+            {"name": "Microsoft David Desktop", "gender": "Male", "culture": "en-US"},
+            {"name": "Microsoft Zira Desktop", "gender": "Female", "culture": "en-US"},
+        ],
+    )
+    try:
+        # Initially off.
+        assert svc.tts_enabled is False
+
+        # "change your voice to female" switches to Zira AND enables speech!
+        r1 = asyncio.run(svc.submit_command("change your voice to female"))
+        assert r1["task"]["state"] == "COMPLETED"
+        assert svc.tts_voice == "Microsoft Zira Desktop"
+        assert svc.tts_enabled is True
+        assert "Microsoft Zira Desktop" in r1["reply"]
+
+        # "switch to male voice" switches to David.
+        r2 = asyncio.run(svc.submit_command("switch to male voice"))
+        assert svc.tts_voice == "Microsoft David Desktop"
+        assert svc.tts_enabled is True
+        assert "David" in r2["reply"]
+
+        # "speak faster" bumps speed from 1.0 -> 1.2.
+        r3 = asyncio.run(svc.submit_command("speak faster"))
+        assert svc.tts_speed == 1.2
+        assert "1.2x" in r3["reply"]
+
+        # "please stop speaking" mutes TTS output WITHOUT pausing mic listening!
+        r4 = asyncio.run(svc.submit_command("please stop speaking"))
+        assert svc.tts_enabled is False
+        assert svc.voice_paused is False
+        assert svc._tts.stops >= 1
+        assert "stopped speaking" in r4["reply"].lower()
+
+        # "can u speak right now" re-enables speech and speaks immediately.
+        r5 = asyncio.run(svc.submit_command("can u speak right now"))
+        assert svc.tts_enabled is True
+        assert "yes, i can speak now" in r5["reply"].lower()
+
+        # AgentCore tool selection includes set_atlas_settings for natural voice requests.
+        from freefall.desktop.agent import select_tools_for_query
+
+        tool_names = [t["function"]["name"] for t in select_tools_for_query("talk like a woman slower")]
+        assert "set_atlas_settings" in tool_names
+
+        # Prefs persistence helper stores tts settings cleanly.
+        svc.use_vault = True
+        svc._prefs_path = tmp_path / "desktop_prefs.json"
+        svc._save_prefs()
+        saved = json.loads(svc._prefs_path.read_text(encoding="utf-8"))
+        assert saved["tts_voice"] == "Microsoft David Desktop"
+        assert saved["tts_enabled"] is True
+        assert saved["tts_speed"] == 1.2
+    finally:
+        svc.close()
+
+
+def test_agent_set_atlas_settings_tool_calls_service(tmp_path, monkeypatch):
+    import asyncio
+    from freefall.desktop.agent import AgentCore
+    from freefall.tasks.state import TaskExecution, TaskState
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    monkeypatch.setattr(
+        svc,
+        "_get_voice_profiles",
+        lambda: [
+            {"name": "Microsoft David Desktop", "gender": "Male", "culture": "en-US"},
+            {"name": "Microsoft Zira Desktop", "gender": "Female", "culture": "en-US"},
+        ],
+    )
+    try:
+        t = TaskExecution(task_id=91, description="set voice")
+        t.transition(TaskState.PLANNING)
+        t.transition(TaskState.EXECUTING)
+        res = asyncio.run(
+            svc.agent._execute_tool(
+                t,
+                "set_atlas_settings",
+                {"tts_voice": "female", "tts_speed": 0.9},
+            )
+        )
+        assert res["ok"] is True
+        assert res["tts_voice"] == "Microsoft Zira Desktop"
+        assert res["tts_enabled"] is True
+        assert svc.tts_speed == 0.9
+    finally:
+        svc.close()

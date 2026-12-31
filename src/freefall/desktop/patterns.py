@@ -229,5 +229,43 @@ TAKE_SCREENSHOT_RE = re.compile(
     r"|^screen\s*shot(?:\s+(?:this|now|please))?[.!?]*$",
     re.I,
 )
+# ---- ATLAS self-voice & TTS settings patterns ----
+
+TTS_CHANGE_VOICE_RE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|hey\s+atlas|atlas)[,\s]+)?"
+    r"(?:change|switch|set|make|use|turn)\s+(?:your\s+|the\s+|my\s+)?(?:atlas\s+)?voice"
+    r"(?:\s+(?:to|into|as))?\s+(?:a\s+|an\s+|the\s+)?(.+?)(?:\s+voice)?(?:\s+(?:please|now|for\s+me))?[.!?]*$"
+    r"|^(?:(?:please|can\s+you|could\s+you|hey\s+atlas|atlas)[,\s]+)?"
+    r"(?:change|switch|set|use|speak\s+(?:in|with)|talk\s+(?:in|with))\s+(?:to\s+)?(?:a\s+|an\s+|the\s+)?(female|male|woman|girl|lady|man|boy|zira|david)(?:\s+voice)?(?:\s+(?:please|now|for\s+me))?[.!?]*$",
+    re.I,
+)
+TTS_STOP_SPEAK_RE = re.compile(
+    r"^(?:(?:please|ok|okay|hey\s+atlas|atlas)[,\s]+)?"
+    r"(?:stop\s+(?:speaking|talking)|be\s+quiet|quiet\s+please|shut\s+up|"
+    r"(?:turn\s+off|disable|mute)\s+(?:your\s+|the\s+)?(?:voice|speech|tts|audio\s+reply|speaking)|"
+    r"mute\s+yourself|don'?t\s+speak|do\s+not\s+speak)(?:\s+(?:right\s+now|now|please|atlas))?[.!?]*$",
+    re.I,
+)
+TTS_START_SPEAK_RE = re.compile(
+    r"^(?:(?:please|ok|okay|hey\s+atlas|atlas)[,\s]+)?"
+    r"(?:(?:can|could|will)\s+(?:you|u)\s+(?:speak|talk)(?:\s+(?:to\s+me|right\s+now|now|please))?|"
+    r"(?:speak|talk)\s+(?:to\s+me|right\s+now|now|out\s+loud)|"
+    r"(?:turn\s+on|enable|unmute)\s+(?:your\s+|the\s+)?(?:voice|speech|tts|speaking)|"
+    r"unmute\s+yourself|say\s+something|test\s+(?:your\s+)?voice)[.!?]*$",
+    re.I,
+)
+TTS_SPEED_RE = re.compile(
+    r"^(?:(?:please|can\s+you|could\s+you|hey\s+atlas|atlas)[,\s]+)?"
+    r"(?:(speak|talk)\s+(?:a\s+bit\s+|a\s+little\s+|slightly\s+)?(faster|quicker|slower|normally)|"
+    r"(speed\s+up|slow\s+down)(?:\s+(?:your\s+)?(?:voice|speech))?|"
+    r"(?:reset|normal)\s+(?:your\s+)?(?:voice|speech)\s+speed)(?:\s+(?:please|now))?[.!?]*$",
+    re.I,
+)
+TTS_INFO_RE = re.compile(
+    r"^(?:what|which)\s+voices?\s+(?:are\s+you\s+using|do\s+you\s+have|are\s+available|can\s+you\s+use)"
+    r"(?:\s+(?:right\s+now|now|please))?[.!?]*$",
+    re.I,
+)
+
 LIST_WINDOWS_RE = re.compile(r"^(?:list|show)\s+(?:open\s+)?windows?$", re.I)
 LIST_DIR_RE = re.compile(r"^(?:list|show)\s+(?:files|folder|dir|directory)(?:\s+in)?\s+(.+)$", re.I)
