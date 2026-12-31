@@ -331,7 +331,7 @@ class DesktopService:
         self._recorder.start()
         return {"listening": True, "stt": self.stt_spec}
 
-    def _stt_candidates(self, *, cloud_only: bool = False) -> list[str]:
+    def _stt_candidates(self, *, cloud_only: bool = False, allow_warm_local: bool = False) -> list[str]:
         if self.stt_spec.startswith("fake:"):
             return [self.stt_spec]
         ordered: list[str] = [self.stt_spec]
@@ -347,13 +347,18 @@ class DesktopService:
         if os.environ.get("OPENAI_API_KEY") or self._vault_has("OPENAI_API_KEY"):
             if "openai:gpt-4o-mini-transcribe" not in ordered:
                 ordered.append("openai:gpt-4o-mini-transcribe")
-        if not cloud_only:
+        if not cloud_only or allow_warm_local:
             try:
                 from ..audio import local_speech
 
-                local_spec = local_speech.downloaded()
-                if local_spec and local_spec not in ordered:
-                    ordered.append(local_spec)
+                if not cloud_only:
+                    local_spec = local_speech.downloaded()
+                    if local_spec and local_spec not in ordered:
+                        ordered.append(local_spec)
+                elif allow_warm_local and local_speech._model is not None:
+                    warm_spec = local_speech._model.spec
+                    if warm_spec and warm_spec not in ordered:
+                        ordered.append(warm_spec)
             except Exception:
                 pass
         now = time.monotonic()
@@ -364,6 +369,8 @@ class DesktopService:
         ]
         if active:
             return active
+        if cloud_only and allow_warm_local:
+            return ordered[-1:]
         cloud = [s for s in ordered if not s.startswith(("whisper:", "parakeet:", "canary:"))]
         return cloud[:1] if (cloud_only and cloud) else ordered[-1:]
 
@@ -377,12 +384,13 @@ class DesktopService:
         *,
         prompt: str | None = None,
         cloud_only: bool = False,
+        allow_warm_local: bool = False,
         per_provider_timeout_s: float | None = None,
     ) -> tuple[str, str, float]:
         self.hydrate_vault_keys()
         self.cfg.stt_language = "" if self.stt_language == "auto" else self.stt_language
         last_exc: Exception | None = None
-        for spec in self._stt_candidates(cloud_only=cloud_only):
+        for spec in self._stt_candidates(cloud_only=cloud_only, allow_warm_local=allow_warm_local):
             is_local = spec.startswith(("whisper:", "parakeet:", "canary:"))
             if prompt is None and not self.voice_paused:
                 self._emit_overlay(
@@ -525,16 +533,18 @@ class DesktopService:
         pending = self._pending_approval
         prompt = _APPROVAL_STT_PROMPT if pending is not None else _INTERRUPT_STT_PROMPT
         try:
-            # Strict cloud-only fast path for barge-in/approval: NEVER stall 24s loading CPU whisper:small!
+            # Fast path for barge-in/approval: NEVER stall 24s cold-loading CPU whisper:small,
+            # but allow an already-warm offline model as fallback when cloud STT hits 429.
             raw_text, _spec, _ms = await asyncio.wait_for(
                 self._transcribe_with_fallback(
                     pcm,
                     rate,
                     prompt=prompt,
                     cloud_only=True,
+                    allow_warm_local=(pending is not None),
                     per_provider_timeout_s=3.5,
                 ),
-                timeout=4.5,
+                timeout=7.5 if pending is not None else 4.5,
             )
         except Exception as exc:
             if pending is not None and self._pending_approval is pending:
@@ -549,7 +559,7 @@ class DesktopService:
                 self.resolve_approval(decision)
                 return
             short = transcript[:32]
-            self._emit_overlay("approval", f"Heard {short!r} — say 'Approve' or 'Deny' ({pending.summary})")
+            self._emit_overlay("approval", f"Heard {short!r} — say yes/do it or no/cancel ({pending.summary})")
             return
         is_thinking = self._has_active_task() or (self._handsfree is not None and self._handsfree.is_busy)
         if not is_thinking:
@@ -711,7 +721,7 @@ class DesktopService:
         ev = asyncio.Event()
         pending = PendingApproval(task_id=task.task_id, tool_name=tool_name, summary=summary, args=args, event=ev)
         self._pending_approval = pending
-        self._emit_overlay("approval", f"Approve? {summary} (say 'Approve' or 'Deny')")
+        self._emit_overlay("approval", f"Approve? {summary} (say yes/do it or no/cancel)")
         try:
             await asyncio.wait_for(ev.wait(), timeout=120.0)
             return pending.approved

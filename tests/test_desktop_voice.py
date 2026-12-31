@@ -290,6 +290,14 @@ def test_stt_cloud_only_skips_local_and_orders_flash_preview(tmp_path, monkeypat
         assert "whisper:small" not in fast_cands
         # gemini-3-flash-preview precedes gemini-flash-lite-latest (faster, no >8s timeout).
         assert fast_cands.index("gemini:gemini-3-flash-preview") < fast_cands.index("gemini:gemini-flash-lite-latest")
+        # Already-warm offline model is only appended when allow_warm_local=True.
+        class _WarmModel:
+            spec = "whisper:small"
+
+        monkeypatch.setattr("freefall.audio.local_speech._model", _WarmModel())
+        warm_cands = svc._stt_candidates(cloud_only=True, allow_warm_local=True)
+        assert warm_cands[-1] == "whisper:small"
+        assert "whisper:small" not in svc._stt_candidates(cloud_only=True)
     finally:
         svc.close()
 

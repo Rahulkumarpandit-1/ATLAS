@@ -276,12 +276,27 @@ def test_sanitize_messages_for_gemini_handles_unsigned_tool_calls():
 def test_parse_voice_approval_is_strict():
     from freefall.desktop.service import parse_voice_approval
 
-    for phrase in ("yes", "Approve.", "approve it", "yes approve", "go ahead!", "haan", "ok"):
-        assert parse_voice_approval(phrase) is True
-    for phrase in ("no", "Deny.", "deny it", "no cancel", "cancel", "nahi", "stop"):
-        assert parse_voice_approval(phrase) is False
-    for phrase in ("maybe", "what is this", "open chrome", "yes delete everything else"):
-        assert parse_voice_approval(phrase) is None
+    for phrase in (
+        "yes", "Approve.", "approve it", "yes approve", "go ahead!", "haan", "ok",
+        "yes close it", "yes approved", "okay close the tab", "yeah approve it",
+        "sure go ahead", "you can close it", "go ahead and close the tab",
+        "yeah go ahead and close it", "ok you can close the tab", "just do it",
+        "go for it", "yes go for it", "sounds good", "sure thing", "absolutely",
+        "haan band kar do", "alright do it", "yes please close it",
+    ):
+        assert parse_voice_approval(phrase) is True, phrase
+    for phrase in (
+        "no", "Deny.", "deny it", "no cancel", "cancel", "nahi", "stop",
+        "no don't close it", "wait cancel that", "keep it open", "nah leave it", "yes actually no",
+        "wait", "hold on", "never mind", "skip it", "forget it",
+    ):
+        assert parse_voice_approval(phrase) is False, phrase
+    for phrase in (
+        "maybe", "yes or no", "not sure", "what is this", "open chrome",
+        "yes delete everything else", "should I close it?", "maybe yes",
+        "wait a second",
+    ):
+        assert parse_voice_approval(phrase) is None, phrase
 
 
 def test_agent_rejects_hallucinated_action_without_tool_call():

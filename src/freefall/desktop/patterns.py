@@ -35,7 +35,7 @@ CLOSE_ATLAS_RE = re.compile(
 )
 
 WAKE_STT_PROMPT = "ATLAS, Hey ATLAS, Start, Start listening, Wake up, Close ATLAS."
-APPROVAL_STT_PROMPT = "Approve, Deny, Yes, No, Cancel, Go ahead, Stop."
+APPROVAL_STT_PROMPT = "Approve, Approved, Yes, Yes close it, Do it, Go ahead, Go for it, Deny, No, Cancel, Don't do it, Wait, Stop."
 INTERRUPT_STT_PROMPT = "ATLAS, Hey ATLAS, Atlast, Cancel, Stop, Wait."
 STT_VOCAB_PROMPT = (
     "ATLAS, Antigravity, Google Chrome, Firefox, Chrome tab, YouTube, WhatsApp, VS Code, Notepad, "
@@ -60,14 +60,72 @@ VOICE_DENY_PHRASES = frozenset(
 )
 
 
+_APPROVAL_AMBIGUOUS_RE = re.compile(
+    r"\b(?:maybe|perhaps|might|not\s+sure|unsure|dunno|don't\s+know|idk|hmm|uh+|um+|wait\s+a|or)\b",
+    re.I,
+)
+_APPROVAL_DENY_RE = re.compile(
+    r"\b(?:no|nope|nah|deny|denied|reject|rejected|cancel|cancelled|canceled|abort|stop|wait|hold\s+on|"
+    r"never\s*mind|forget\s+it|don't|dont|do\s+not|never|nahi|mat\s+karo|ruko|leave\s+it|skip(?:\s+it)?|keep\s+it|not\s+now)\b",
+    re.I,
+)
+_APPROVAL_YES_LEAD_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|atlas|please|just)\s+)*"
+    r"(?:yes|yeah|yep|yup|ya|approve|approved|confirm|confirmed|allow|allowed|"
+    r"go\s+ahead|go\s+for\s+it|proceed|do\s+it|do\s+that|sure(?:\s+thing)?|alright|all\s+right|"
+    r"fine|of\s+course|absolutely|definitely|sounds\s+good|looks\s+good|"
+    r"please\s+do|ok|okay|haan|ha|kar\s+do|band\s+kar\s+do|theek\s+hai|bilkul|chalo)"
+    r"(?:\s+(?:please|atlas|now|bro|buddy|just|it|that|this|close|shut|open|press|send|save|delete|launch|"
+    r"run|create|exit|quit|approve|approved|confirm|allow|proceed|go|ahead|for|do|yes|yeah|ok|okay|"
+    r"the|my|tab|window|app|file|folder|message|kar|do|band|hai))*"
+    r"$",
+    re.I,
+)
+_APPROVAL_ACTION_CONFIRM_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|yes|yeah|yep|yup|ya|sure|alright|please|atlas)\s+)*"
+    r"(?:go\s+ahead(?:\s+and)?|you\s+can(?:\s+just)?|just)\s+"
+    r"(?:close|shut|open|press|do|run|launch|save|create|exit|quit|approve|allow)\b"
+    r"(?:\s+\w+){0,4}$",
+    re.I,
+)
+
+
 def parse_voice_approval(text: str) -> bool | None:
-    """Strictly parse explicit voice Approve/Deny replies (never guesses on ambiguous text)."""
-    norm = re.sub(r"[^a-z0-9'\s]+", " ", (text or "").strip().casefold())
+    """Understand natural voice Approve/Deny replies while rejecting ambiguous/unrelated speech.
+
+    Safety invariants:
+    - Questions (`?`), hedged replies (`maybe`, `not sure`, `yes or no`), and unrelated
+      sentences always return `None` (never guess approval on consequential actions!).
+    - Any explicit negation/deny wins over affirmative words (`"yes wait no cancel"` -> False
+      or None when mixed with hedging).
+    """
+    raw = (text or "").strip()
+    if not raw or "?" in raw:
+        return None
+    norm = re.sub(r"[^a-z0-9'\s]+", " ", raw.casefold())
     norm = " ".join(norm.split())
+    if not norm:
+        return None
     if norm in VOICE_APPROVE_PHRASES:
         return True
     if norm in VOICE_DENY_PHRASES:
         return False
+    # Never guess on long unrelated sentences or hedged/contradictory phrasing.
+    words = norm.split()
+    if len(words) > 8:
+        return None
+    if _APPROVAL_AMBIGUOUS_RE.search(norm):
+        return None
+    has_deny = bool(_APPROVAL_DENY_RE.search(norm))
+    has_yes = bool(_APPROVAL_YES_LEAD_RE.match(norm) or _APPROVAL_ACTION_CONFIRM_RE.match(norm))
+    if has_deny and has_yes:
+        # Explicit phrases like "no don't do it" don't match yes_lead; if both appear
+        # (e.g. "yes actually no"), refuse to auto-approve — treat as deny.
+        return False
+    if has_deny:
+        return False
+    if has_yes:
+        return True
     return None
 
 
