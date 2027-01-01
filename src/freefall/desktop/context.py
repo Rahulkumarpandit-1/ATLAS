@@ -42,7 +42,21 @@ _SITE_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 _MEDIA_SITES = frozenset({"youtube", "spotify", "netflix"})
-_MEDIA_APPS = frozenset({"spotify", "vlc", "media player", "youtube"})
+_MEDIA_APPS = frozenset({"spotify", "vlc", "media player", "youtube", "mpv", "mpc-hc", "mpc-be", "potplayer"})
+_MEDIA_EXES = frozenset(
+    {
+        "vlc.exe",
+        "spotify.exe",
+        "mpv.exe",
+        "mpc-hc64.exe",
+        "mpc-hc.exe",
+        "mpc-be64.exe",
+        "potplayermini64.exe",
+        "potplayer.exe",
+        "wmplayer.exe",
+        "microsoft.media.player.exe",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -87,6 +101,8 @@ class DesktopContext:
     @property
     def is_media_active(self) -> bool:
         if self.browser is not None and self.browser.is_media_site:
+            return True
+        if self.active_exe in _MEDIA_EXES:
             return True
         low = self.foreground_title.casefold()
         return any(m in low for m in _MEDIA_APPS)
@@ -147,6 +163,14 @@ _EXE_APP_NAMES: dict[str, str] = {
     "notepad.exe": "notepad",
     "spotify.exe": "spotify",
     "vlc.exe": "vlc",
+    "mpv.exe": "mpv",
+    "mpc-hc64.exe": "mpc-hc",
+    "mpc-hc.exe": "mpc-hc",
+    "mpc-be64.exe": "mpc-be",
+    "potplayermini64.exe": "potplayer",
+    "potplayer.exe": "potplayer",
+    "wmplayer.exe": "windows media player",
+    "microsoft.media.player.exe": "media player",
     "whatsapp.exe": "whatsapp",
     "obs64.exe": "obs",
     "slack.exe": "slack",
@@ -242,7 +266,11 @@ class ContextEngine:
         for w in wins:
             b = parse_browser_title(w.title, hwnd=w.hwnd)
             low = w.title.casefold()
-            if (b is not None and b.is_media_site) or any(m in low for m in _MEDIA_APPS):
+            if (
+                (b is not None and b.is_media_site)
+                or (w.exe_name or "").casefold() in _MEDIA_EXES
+                or any(m in low for m in _MEDIA_APPS)
+            ):
                 media_wins.append(w)
 
         ctx = DesktopContext(

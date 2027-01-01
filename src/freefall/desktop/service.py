@@ -48,6 +48,13 @@ from .draw_overlay import get_draw_overlay
 from .early_exec import EarlyExecStats
 from .intent import resolve_intent
 from .live_voice import DEFAULT_LIVE_MODEL, GeminiLiveVoiceSession
+from .media_control import (
+    detect_player_profile,
+    format_hhmmss,
+    format_human_duration,
+    parse_media_command,
+    plan_relative_seek_steps,
+)
 from .native_capture import NativeCaptureBridge
 from .override_watch import OverrideWatcher
 from .watchdog import SystemWatchdog
@@ -691,6 +698,7 @@ class DesktopService:
             or _TTS_CHANGE_VOICE_RE.match(candidate)
             or _TTS_SPEED_RE.match(candidate)
             or _VOICE_SLEEP_RE.match(candidate)
+            or parse_media_command(candidate) is not None
         ):
             return candidate
         return ""
@@ -1721,6 +1729,122 @@ class DesktopService:
             label = f"{verb} {resolved.target_label}{via}." if resolved.target_label else f"{verb} playback{via}."
             task.complete(label)
             return label, "context"
+
+        if intent.startswith("media_"):
+            from . import cdp
+
+            params = dict(resolved.params or {})
+            action = str(params.get("action") or intent.removeprefix("media_"))
+            secs = int(params.get("seconds") or 0)
+            exe_name = str(params.get("exe_name") or "")
+            site = str(params.get("site") or "")
+            profile = detect_player_profile(exe_name=exe_name, title=resolved.target_label, site=site)
+
+            # For browser players, prefer exact verified Chrome CDP DOM seek when available!
+            if action in ("seek_absolute", "seek_relative") and profile.name in ("youtube", "generic"):
+                try:
+                    tabs = await asyncio.to_thread(cdp.list_tabs)
+                except Exception:
+                    tabs = []
+                media_tabs = cdp.find_media_tabs(tabs)
+                if media_tabs:
+                    cdp_res = await cdp.seek_media(
+                        media_tabs[0].ws_url,
+                        absolute_s=secs if action == "seek_absolute" else None,
+                        delta_s=secs if action == "seek_relative" else None,
+                    )
+                    if cdp_res.get("ok"):
+                        after_s = int(round(float(cdp_res.get("after", 0))))
+                        dur_s = int(round(float(cdp_res.get("duration", 0))))
+                        ts_txt = f"{format_hhmmss(after_s)} / {format_hhmmss(dur_s)}" if dur_s > 0 else format_hhmmss(after_s)
+                        msg = f"Seeked to {ts_txt} in {media_tabs[0].title[:50]} (verified via browser DOM)."
+                        task.transition(TaskState.EXECUTING, msg)
+                        task.add_action(intent, msg)
+                        task.start_action(intent)
+                        self.context.record_target("media", media_tabs[0].title, app_name="chrome", state="playing")
+                        task.mark_completed(intent)
+                        task.complete(msg)
+                        return msg, "context"
+
+            # OS-level volume/mute fallbacks don't even require Desktop Control ON.
+            if action in ("mute", "volume_up", "volume_down") and profile.name == "generic":
+                os_act = {"mute": "mute", "volume_up": "volume_up", "volume_down": "volume_down"}[action]
+                task.transition(TaskState.EXECUTING, f"{action} via OS media key")
+                task.add_action(intent, f"{action} via OS media key")
+                task.start_action(intent)
+                await asyncio.to_thread(windows_ops.media_control, os_act)
+                task.mark_completed(intent)
+                msg = f"Sent {action.replace('_', ' ')}."
+                task.complete(msg)
+                return msg, "context"
+
+            if not self.allow_desktop_control:
+                msg = f"Enable Desktop Control on the pill to control {profile.name.upper()} timeline/playback."
+                self._notify_control_required(f"Enable Desktop Control for {profile.name.upper()} {action.replace('_', ' ')}")
+                task.complete(msg)
+                return msg, "context"
+
+            task.transition(TaskState.EXECUTING, f"{action} on {resolved.target_label} ({profile.name})")
+            task.add_action(intent, f"{action} on {resolved.target_label}")
+            task.start_action(intent)
+
+            # Focus the target player window cleanly if it isn't foreground right now.
+            if resolved.target_hwnd and resolved.target_hwnd != ctx.foreground_hwnd:
+                try:
+                    await asyncio.to_thread(windows_ops.switch_window, hwnd=resolved.target_hwnd)
+                    await asyncio.sleep(0.18)
+                except Exception:
+                    pass
+
+            if action == "seek_absolute":
+                if not profile.goto_combo:
+                    msg = (
+                        f"{profile.name.upper()} doesn't expose a direct Go-To-Time shortcut without Chrome CDP. "
+                        "Try a relative skip like 'skip 2 min forward' or 'rewind 30 seconds'."
+                    )
+                    task.mark_failed(intent, "no goto_combo")
+                    task.complete(msg)
+                    return msg, "context"
+                ts = format_hhmmss(secs)
+                await asyncio.to_thread(computer_use.press_combo, profile.goto_combo)
+                await asyncio.sleep(0.24)
+                await asyncio.to_thread(computer_use.type_text, ts, press_enter=True)
+                msg = f"Jumped {profile.name.upper()} to {ts} ({profile.goto_combo} -> {ts})."
+            elif action == "seek_relative":
+                combos, achieved = plan_relative_seek_steps(profile, secs)
+                if not combos:
+                    msg = f"No jump needed for {secs}s in {profile.name.upper()}."
+                else:
+                    for combo in combos:
+                        await asyncio.to_thread(computer_use.press_combo, combo)
+                        await asyncio.sleep(0.06)
+                    direction = "forward" if secs > 0 else "back"
+                    msg = (
+                        f"Skipped {direction} {format_human_duration(achieved)} in {profile.name.upper()} "
+                        f"({len(combos)} shortcut step{'s' if len(combos) != 1 else ''})."
+                    )
+                    if abs(achieved - secs) >= 5:
+                        msg += f" (Requested {format_human_duration(secs)}; capped to safe key steps.)"
+            else:
+                combo = (profile.combos or {}).get(action, "")
+                if not combo:
+                    msg = f"'{action.replace('_', ' ')}' isn't mapped for {profile.name.upper()}."
+                    task.mark_failed(intent, "unmapped action")
+                    task.complete(msg)
+                    return msg, "context"
+                await asyncio.to_thread(computer_use.press_combo, combo)
+                msg = f"Sent {action.replace('_', ' ')} ({combo}) to {profile.name.upper()}."
+
+            self.context.record_target(
+                "media",
+                resolved.target_label,
+                app_name=profile.name,
+                hwnd=resolved.target_hwnd or ctx.foreground_hwnd,
+                state="active",
+            )
+            task.mark_completed(intent)
+            task.complete(msg)
+            return msg, "context"
 
         if intent == "window_close_current":
             summary = f"Close window: {resolved.target_label}"

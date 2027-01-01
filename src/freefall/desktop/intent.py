@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .context import DesktopContext
+from .media_control import parse_media_command
 
 # Trailing location/relative clauses ("...which is on Chrome tab", "...in Chrome", "...that is open")
 _CTX_TAIL = r"(?:\s+(?:which|that|in|on|from|currently|already|right\s+now|please|now)\b.*)?"
@@ -167,6 +168,59 @@ def resolve_intent(text: str, ctx: DesktopContext) -> ResolvedIntent | None:
             # Bare "stop" belongs to voice-pause / task-cancel routing, not media.
             return None
         return _resolve_media_target(ctx, intent="media_pause", pronoun=(" it" in f" {low}" or " this" in f" {low}" or " that" in f" {low}"))
+
+    # 2b. Universal media timeline seek & player controls (VLC, YouTube, mpv, MPC, generic).
+    if (mc := parse_media_command(cleaned)) is not None:
+        # Resolve exact media window target (foreground player > recent media target > single open player).
+        if ctx.is_media_active:
+            target_w = next((w for w in ctx.windows if w.hwnd == ctx.foreground_hwnd), None)
+            label = ctx.browser.tab_title if ctx.browser is not None else ctx.foreground_title
+            hwnd = ctx.foreground_hwnd
+            exe = target_w.exe_name if target_w is not None else ctx.active_exe
+            site = ctx.browser.site if ctx.browser is not None else ""
+            reason = "foreground window is an active media player/site"
+        elif ctx.recent_target is not None and ctx.recent_target.kind == "media":
+            target_w = next((w for w in ctx.windows if w.hwnd == ctx.recent_target.hwnd), None)
+            label = target_w.title if target_w is not None else ctx.recent_target.label
+            hwnd = target_w.hwnd if target_w is not None else ctx.recent_target.hwnd
+            exe = target_w.exe_name if target_w is not None else ""
+            site = "youtube" if "youtube" in label.casefold() else ""
+            reason = "resolved to fresh recent media target"
+        elif len(ctx.media_windows) == 1:
+            target_w = ctx.media_windows[0]
+            label = target_w.title
+            hwnd = target_w.hwnd
+            exe = target_w.exe_name
+            site = "youtube" if "youtube" in label.casefold() else ""
+            reason = "single open media window matched"
+        elif len(ctx.media_windows) > 1:
+            names = ", ".join(w.title[:40] for w in ctx.media_windows[:3])
+            return ResolvedIntent(
+                intent="ambiguous_media",
+                confidence="ambiguous",
+                target_label=names,
+                reason=f"multiple media players open ({len(ctx.media_windows)})",
+            )
+        else:
+            # No visible media player — let normal local/agent routing handle generic volume/mute.
+            target_w = None
+            label = ""
+            hwnd = 0
+            exe = ""
+            site = ""
+            reason = ""
+        if label:
+            params = mc.to_dict()
+            params.update({"exe_name": exe, "title": label, "site": site})
+            return ResolvedIntent(
+                intent=f"media_{mc.action}",
+                confidence="high",
+                target_label=label,
+                target_hwnd=hwnd,
+                requires_control=True,
+                params=params,
+                reason=reason,
+            )
 
     # 3. Browser navigation & tab actions (only when browser is active!).
     if _BROWSER_BACK_RE.match(cleaned):

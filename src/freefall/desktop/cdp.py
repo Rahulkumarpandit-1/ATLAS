@@ -142,6 +142,35 @@ async def set_media_playing(ws_url: str, *, playing: bool) -> dict[str, Any]:
     return val if isinstance(val, dict) else {"found": False, "ok": False}
 
 
+async def seek_media(ws_url: str, *, absolute_s: float | None = None, delta_s: float | None = None) -> dict[str, Any]:
+    """Seek a browser tab's DOM `<video>`/`<audio>` directly and verify the new timestamp."""
+    if absolute_s is not None:
+        expr = f"const target = {float(absolute_s):.3f};"
+    elif delta_s is not None:
+        expr = f"const target = Number(m.currentTime || 0) + ({float(delta_s):.3f});"
+    else:
+        return {"found": False, "ok": False, "error": "absolute_s or delta_s required"}
+    js = f"""(() => {{
+      const m = document.querySelector('video, audio');
+      if (!m) return {{found: false, ok: false}};
+      const before = Number(m.currentTime || 0);
+      const dur = Number.isFinite(m.duration) ? Number(m.duration) : 0;
+      {expr}
+      const clamped = dur > 0 ? Math.max(0, Math.min(dur, target)) : Math.max(0, target);
+      m.currentTime = clamped;
+      return {{
+        found: true,
+        ok: true,
+        before,
+        after: Number(m.currentTime || clamped),
+        duration: dur,
+        title: String(document.title || '').slice(0, 120)
+      }};
+    }})()"""
+    val = await eval_js(ws_url, js)
+    return val if isinstance(val, dict) else {"found": False, "ok": False}
+
+
 async def extract_page_text(ws_url: str, *, max_chars: int = 2400) -> dict[str, Any]:
     """Extract bounded visible text from a tab (marked untrusted data)."""
     cap = max(200, min(6000, int(max_chars)))
