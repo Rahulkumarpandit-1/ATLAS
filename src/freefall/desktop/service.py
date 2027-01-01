@@ -644,6 +644,57 @@ class DesktopService:
             return task.to_dict()
         return None
 
+    @staticmethod
+    def _extract_command_during_approval(transcript: str) -> str:
+        """Return a clear NEW command spoken during a pending approval, or '' otherwise.
+
+        Fail-safe: hedged/ambiguous phrases and short approval-like replies ('yes', 'maybe',
+        'wait', 'close it', 'do it') return '' so the approval prompt stays put.
+        """
+        raw = (transcript or "").strip()
+        if not raw:
+            return ""
+        candidate = raw
+        if (wm := _LEADING_WAKE_PREFIX_RE.match(raw)) is not None:
+            inner = (wm.group(1) or wm.group(2) or "").strip()
+            if inner:
+                candidate = inner
+        candidate = candidate.strip().rstrip(".!").strip()
+        if not candidate:
+            return ""
+        low = candidate.casefold()
+        # Reject short fillers, hedging, or ambiguous words referencing the pending prompt.
+        if re.search(r"\b(?:maybe|perhaps|might|not\s+sure|unsure|dunno|idk|hmm|uh+|um+|wait|hold\s+on|or)\b", low):
+            return ""
+        if low in ("close it", "close that", "shut it", "do it", "do that", "press it", "send it", "delete it"):
+            return ""
+        # Match explicit non-ambiguous commands (safe navigation/media/system/app/search/window).
+        if (
+            _SWITCH_RE.match(candidate)
+            or _OTHER_WINDOW_RE.match(candidate)
+            or _DESCRIPTIVE_SWITCH_RE.match(candidate)
+            or _EXISTING_OPEN_RE.match(candidate)
+            or _OPEN_APP_RE.match(candidate)
+            or _LIST_WINDOWS_RE.match(candidate)
+            or _MEDIA_PAUSE_RE.match(candidate)
+            or _MEDIA_NAV_RE.match(candidate)
+            or _PLAY_YOUTUBE_RE.match(candidate)
+            or _SEARCH_CURRENT_TAB_RE.match(candidate)
+            or _SEARCH_RE.match(candidate)
+            or _TIME_DATE_RE.match(candidate)
+            or _BATTERY_RE.match(candidate)
+            or _ACTIVE_CONTEXT_RE.match(candidate)
+            or _WINDOW_STATE_RE.match(candidate)
+            or _TAKE_SCREENSHOT_RE.match(candidate)
+            or _TTS_STOP_SPEAK_RE.match(candidate)
+            or _TTS_START_SPEAK_RE.match(candidate)
+            or _TTS_CHANGE_VOICE_RE.match(candidate)
+            or _TTS_SPEED_RE.match(candidate)
+            or _VOICE_SLEEP_RE.match(candidate)
+        ):
+            return candidate
+        return ""
+
     async def _handle_voice_approval(self, pcm: bytes, rate: int) -> None:
         if len(pcm) < 3200 or rms_dbfs(pcm) < -42.0:
             return
@@ -674,6 +725,21 @@ class DesktopService:
             decision = parse_voice_approval(transcript)
             if decision is not None:
                 self.resolve_approval(decision)
+                return
+            # If the user spoke a clear NEW command (e.g. "Switch to Chrome"), safely
+            # cancel/deny the stale pending approval (NEVER run it!) and execute the new command.
+            new_cmd = self._extract_command_during_approval(transcript)
+            if new_cmd:
+                self.cancel_active_task_only("Superseded by new voice command")
+                self.voice_paused = False
+                self._emit_overlay("thinking", f"Cancelled pending — running: {new_cmd}", force=True)
+                if self._handsfree is not None and self._handsfree.active:
+                    async def _run_replacement() -> str:
+                        res = await self.submit_command(new_cmd)
+                        return str(res.get("reply") or "")
+                    self._handsfree.replace_turn(_run_replacement)
+                else:
+                    self.start_command_async(new_cmd)
                 return
             short = transcript[:32]
             self._emit_overlay("approval", f"Heard {short!r} — say yes/do it or no/cancel ({pending.summary})")
@@ -1447,7 +1513,21 @@ class DesktopService:
 
         task.transition(TaskState.PLANNING, "analyzing request")
         # Fast path 1: zero-latency deterministic local commands.
-        handled = await self._try_local_command(cleaned, task)
+        try:
+            handled = await self._try_local_command(cleaned, task)
+        except asyncio.CancelledError:
+            if self._pending_approval is not None and self._pending_approval.task_id == task.task_id:
+                self._pending_approval = None
+            raise
+        except Exception as exc:
+            err = redact(str(exc))
+            self._last_error = err
+            if self._pending_approval is not None and self._pending_approval.task_id == task.task_id:
+                self._pending_approval = None
+            if not task.is_terminal:
+                task.fail(err)
+            self._finish_reply(task, f"Error: {err}", "error")
+            return {"task": task.to_dict(), "reply": f"Error: {err}"}
         if handled is not None:
             reply, source = handled
             self._finish_reply(task, reply, source)
@@ -1462,10 +1542,14 @@ class DesktopService:
                 try:
                     reply, metrics = await self.agent.run(cleaned, task)
                 except asyncio.CancelledError:
+                    if self._pending_approval is not None and self._pending_approval.task_id == task.task_id:
+                        self._pending_approval = None
                     raise
                 except Exception as exc:
                     err = redact(str(exc))
                     self._last_error = err
+                    if self._pending_approval is not None and self._pending_approval.task_id == task.task_id:
+                        self._pending_approval = None
                     if not task.is_terminal:
                         task.fail(err)
                     self._finish_reply(task, f"Error: {err}", "error")
@@ -1475,7 +1559,17 @@ class DesktopService:
                 return {"task": task.to_dict(), "reply": reply, "metrics": metrics}
 
         # Fallback: native Freefall Rust client (`freefall-windows.exe`) or Python dry-run CLI.
-        reply = await self._run_brain_dry_run(cleaned, task)
+        try:
+            reply = await self._run_brain_dry_run(cleaned, task)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            err = redact(str(exc))
+            self._last_error = err
+            if not task.is_terminal:
+                task.fail(err)
+            self._finish_reply(task, f"Error: {err}", "error")
+            return {"task": task.to_dict(), "reply": f"Error: {err}"}
         self._finish_reply(task, reply, "brain")
         return {"task": task.to_dict(), "reply": reply}
 
@@ -1682,10 +1776,12 @@ class DesktopService:
                 self._notify_control_required(f"Enable Desktop Control for {intent.replace('_', ' ')}")
                 task.complete(msg)
                 return msg, "context"
+            action_added = False
             if resolved.requires_approval:
                 summary = f"Close browser tab: {resolved.target_label}"
                 task.transition(TaskState.WAITING_FOR_APPROVAL, summary)
                 task.add_action(intent, summary)
+                action_added = True
                 approved = await self._wait_for_approval(task, intent, summary, dict(resolved.params or {}))
                 if not approved:
                     task.transition(TaskState.EXECUTING, "user denied")
@@ -1694,7 +1790,8 @@ class DesktopService:
                     return "Cancelled closing tab.", "context"
             if task.state != TaskState.EXECUTING:
                 task.transition(TaskState.EXECUTING, f"{intent} on {resolved.target_label}")
-            task.add_action(intent, f"{intent.replace('_', ' ')}: {resolved.target_label}")
+            if not action_added:
+                task.add_action(intent, f"{intent.replace('_', ' ')}: {resolved.target_label}")
             task.start_action(intent)
             before_fp = await asyncio.to_thread(computer_use.screen_fingerprint)
             params = resolved.params or {}

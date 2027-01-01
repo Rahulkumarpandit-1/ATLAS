@@ -211,3 +211,125 @@ def test_instant_local_system_commands_zero_llm(tmp_path):
         assert ("active" in r_ctx["reply"].lower()) or ("no active" in r_ctx["reply"].lower())
     finally:
         svc.close()
+
+
+def test_browser_close_tab_approved_no_duplicate_action_id(tmp_path, monkeypatch):
+    from freefall.desktop import computer_use
+    from freefall.desktop.intent import ResolvedIntent
+    from freefall.tasks.state import TaskState
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    svc.allow_desktop_control = True
+    pressed = []
+    monkeypatch.setattr(computer_use, "screen_fingerprint", lambda: None)
+    monkeypatch.setattr(computer_use, "verify_screen_changed", lambda fp, wait_s=0.2: True)
+    monkeypatch.setattr(computer_use, "press_combo", lambda combo: pressed.append(combo))
+
+    async def _fake_approve(_task, _name, _summary, _args):
+        return True
+
+    svc._wait_for_approval = _fake_approve
+    fake_intent = ResolvedIntent(
+        intent="browser_close_tab",
+        confidence="high",
+        target_label="YouTube - Chrome",
+        requires_control=True,
+        requires_approval=True,
+        params={"combo": "ctrl+w"},
+    )
+    monkeypatch.setattr("freefall.desktop.service.resolve_intent", lambda *a, **kw: fake_intent)
+    try:
+        res = asyncio.run(svc.submit_command("close this tab"))
+        assert res["task"]["state"] == TaskState.COMPLETED.value
+        assert "Closed tab" in res["reply"]
+        assert pressed == ["ctrl+w"]
+    finally:
+        svc.close()
+
+
+def test_local_command_exception_fails_task_cleanly_never_blocks_next(tmp_path, monkeypatch):
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    orig = svc._try_local_command
+    calls = {"n": 0}
+
+    async def _flaky(text, task):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("duplicate action_id 'browser_close_tab'")
+        return await orig(text, task)
+
+    monkeypatch.setattr(svc, "_try_local_command", _flaky)
+    try:
+        r1 = asyncio.run(svc.submit_command("close this tab"))
+        assert r1["task"]["state"] == "FAILED"
+        assert "duplicate action_id" in r1["reply"]
+        # Next command must NOT be blocked by "task #... is still running; cancel it first"!
+        r2 = asyncio.run(svc.submit_command("what time is it"))
+        assert r2["task"]["state"] == "COMPLETED"
+        assert "It's " in r2["reply"]
+    finally:
+        svc.close()
+
+
+def test_voice_approval_new_command_denies_stale_and_runs_new(tmp_path, monkeypatch):
+    import struct
+    from freefall.desktop.agent import PendingApproval
+    from freefall.tasks.state import TaskState
+
+    svc = DesktopService(
+        memory_path=tmp_path / "memory.sqlite",
+        pairing_path=tmp_path / "pairing.sqlite",
+        stt_spec="fake:test",
+        tts_spec="fake:test",
+        use_credentials_vault=False,
+    )
+    # 0.25s loud 16kHz PCM16 tone so RMS gate passes.
+    loud_pcm = struct.pack("<" + "h" * 4000, *([12000] * 4000))
+    ran = []
+
+    async def _fake_transcribe(*_a, **_kw):
+        return ("Switch to Chrome.", "fake:test", 5.0)
+
+    monkeypatch.setattr(svc, "_transcribe_with_fallback", _fake_transcribe)
+    monkeypatch.setattr(svc, "start_command_async", lambda cmd: ran.append(cmd) or {"accepted": True})
+
+    try:
+        # Pure helper safety guards: hedging & ambiguous pronouns stay put.
+        assert svc._extract_command_during_approval("maybe") == ""
+        assert svc._extract_command_during_approval("wait") == ""
+        assert svc._extract_command_during_approval("close it") == ""
+        assert svc._extract_command_during_approval("Switch to Chrome.") == "Switch to Chrome"
+        assert svc._extract_command_during_approval("ATLAS open youtube") == "open youtube"
+
+        # Active approval pending -> user says "Switch to Chrome." -> denies stale ctrl+w & runs new cmd!
+        task = svc._new_task("close tab")
+        task.transition(TaskState.PLANNING)
+        task.transition(TaskState.WAITING_FOR_APPROVAL)
+        pending = PendingApproval(
+            task_id=task.task_id,
+            tool_name="browser_close_tab",
+            summary="Press shortcut: ctrl+w",
+            args={},
+            event=asyncio.Event(),
+        )
+        svc._pending_approval = pending
+        asyncio.run(svc._handle_voice_approval(loud_pcm, 16000))
+
+        assert pending.approved is False
+        assert pending.event.is_set()
+        assert task.state == TaskState.CANCELLED
+        assert ran == ["Switch to Chrome"]
+    finally:
+        svc.close()
