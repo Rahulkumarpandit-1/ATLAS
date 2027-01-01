@@ -333,3 +333,28 @@ def test_voice_approval_new_command_denies_stale_and_runs_new(tmp_path, monkeypa
         assert ran == ["Switch to Chrome"]
     finally:
         svc.close()
+
+
+def test_floating_pill_auto_hide_rules():
+    from freefall.desktop.overlay import (
+        DEFAULT_LISTENING_HIDE_S,
+        DEFAULT_LONG_REPLY_HIDE_S,
+        DEFAULT_PAUSED_HIDE_S,
+        DEFAULT_REPLY_HIDE_S,
+        PINNED_STATES,
+        resolve_auto_hide_s,
+    )
+
+    # Idle listening, replies, and paused auto-hide so the top of the screen stays clear.
+    assert resolve_auto_hide_s("listening", "Listening…") == DEFAULT_LISTENING_HIDE_S
+    assert resolve_auto_hide_s("paused", "Paused — say ATLAS") == DEFAULT_PAUSED_HIDE_S
+    assert resolve_auto_hide_s("ok", "Switched to Chrome.") == DEFAULT_REPLY_HIDE_S
+    assert resolve_auto_hide_s("ok", "Long reply truncated…") == DEFAULT_LONG_REPLY_HIDE_S
+    assert resolve_auto_hide_s("error", "Oops") == 4.0
+    assert resolve_auto_hide_s("listening", "Listening…", 1.5) == 1.5
+    # Active speech, thinking, and pinned safety prompts NEVER auto-hide.
+    assert resolve_auto_hide_s("speech", "Hearing you…") is None
+    assert resolve_auto_hide_s("thinking", "Working…") is None
+    assert resolve_auto_hide_s("approval", "Approve? ctrl+w", 2.0) is None
+    assert resolve_auto_hide_s("control_off", "Enable control", 2.0) is None
+    assert "paused" not in PINNED_STATES

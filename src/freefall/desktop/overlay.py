@@ -15,8 +15,35 @@ import time
 from collections.abc import Callable
 
 MAX_PILL_CHARS = 320
-PINNED_STATES = frozenset({"approval", "control_off", "paused"})
+PINNED_STATES = frozenset({"approval", "control_off"})
 DEFAULT_REPLY_HOLD_S = 4.5
+DEFAULT_LISTENING_HIDE_S = 2.5
+DEFAULT_REPLY_HIDE_S = 4.5
+DEFAULT_LONG_REPLY_HIDE_S = 8.0
+DEFAULT_PAUSED_HIDE_S = 2.0
+
+
+def resolve_auto_hide_s(state: str, text: str, auto_hide_s: float = 0.0) -> float | None:
+    """Return auto-hide delay in seconds for a pill state (None = stay visible).
+
+    Safety invariant: `approval`, `control_off`, `speech`, and `thinking` stay
+    visible until resolved or superseded. Idle `listening`, `ok` replies, and
+    `paused` auto-hide so the pill never permanently covers the top of the screen
+    while the microphone continues listening invisibly in the background.
+    """
+    if state in PINNED_STATES or state in ("speech", "thinking"):
+        return None
+    if auto_hide_s > 0:
+        return auto_hide_s
+    if state == "listening":
+        return DEFAULT_LISTENING_HIDE_S
+    if state == "paused":
+        return DEFAULT_PAUSED_HIDE_S
+    if state == "ok":
+        return DEFAULT_LONG_REPLY_HIDE_S if text.endswith("…") else DEFAULT_REPLY_HIDE_S
+    if state == "error":
+        return 4.0
+    return None
 
 _MD_TABLE_SEP_RE = re.compile(r"\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?")
 _MD_HEADING_RE = re.compile(r"(?:^|\n)\s*#{1,6}\s*")
@@ -237,8 +264,9 @@ class FloatingPill:
                 hide_at = None
                 hold_until = 0.0
             elif state == "paused":
-                hide_at = None
-                hold_until = 0.0
+                delay = resolve_auto_hide_s(state, text, auto_hide_s)
+                hide_at = (now + delay) if delay is not None else None
+                hold_until = now + (delay if delay is not None else DEFAULT_PAUSED_HIDE_S)
             elif state == "ok":
                 if text.endswith("…") and self._on_open_dashboard is not None:
                     _make_btn(
@@ -249,7 +277,8 @@ class FloatingPill:
                         lambda: _invoke(self._on_open_dashboard),
                     )
                     btn_row.pack(fill="x", padx=(20, 0), pady=(7, 0))
-                hide_at = (now + auto_hide_s) if auto_hide_s > 0 else None
+                delay = resolve_auto_hide_s(state, text, auto_hide_s)
+                hide_at = (now + delay) if delay is not None else None
                 hold_until = now + DEFAULT_REPLY_HOLD_S
             elif state == "error":
                 if "still running" in text.lower() and self._on_cancel_task is not None:
@@ -262,10 +291,12 @@ class FloatingPill:
                     hide_at = None
                     hold_until = 0.0
                 else:
-                    hide_at = (now + (auto_hide_s if auto_hide_s > 0 else 4.0))
+                    delay = resolve_auto_hide_s(state, text, auto_hide_s)
+                    hide_at = (now + delay) if delay is not None else None
                     hold_until = now + 2.0
             else:
-                hide_at = (now + auto_hide_s) if auto_hide_s > 0 else None
+                delay = resolve_auto_hide_s(state, text, auto_hide_s)
+                hide_at = (now + delay) if delay is not None else None
                 if state == "speech" or state == "thinking":
                     hold_until = 0.0
 
